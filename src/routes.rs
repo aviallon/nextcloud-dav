@@ -558,9 +558,10 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
         return Ok(not_implemented_with("method"));
     }
 
-    // `?photo` / `?export` need PHP's appdata files and are delegated.
-    if query_requires_php(&query) {
-        return Ok(not_implemented_with("query"));
+    // `?photo` / `?export` need PHP's appdata files and are delegated, each
+    // under its own documented token so the log can tell them apart.
+    if let Some(reason) = query_delegation(&query) {
+        return Ok(not_implemented_with(reason));
     }
 
     let target = parsed.target.clone();
@@ -720,11 +721,15 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
     }
 }
 
-fn query_requires_php(query: &str) -> bool {
+/// The delegation token for a query-borne feature that needs PHP: `photo`
+/// (the appdata avatar) or `export` (the concatenated vCard export).
+/// `None` when the query carries neither.
+fn query_delegation(query: &str) -> Option<&'static str> {
     query
         .split('&')
         .filter_map(|pair| pair.split('=').next())
-        .any(|key| key == "photo" || key == "export")
+        .find(|key| *key == "photo" || *key == "export")
+        .map(|key| if key == "photo" { "photo" } else { "export" })
 }
 
 fn unsupported_method(method: &Method) -> Option<&'static str> {
@@ -2939,11 +2944,13 @@ mod tests {
     }
 
     #[test]
-    fn photo_and_export_delegate_to_php() {
-        assert!(query_requires_php("photo"));
-        assert!(query_requires_php("photo&size=64"));
-        assert!(query_requires_php("export"));
-        assert!(!query_requires_php(""));
+    fn photo_and_export_delegate_to_php_under_their_own_tokens() {
+        assert_eq!(query_delegation("photo"), Some("photo"));
+        assert_eq!(query_delegation("photo&size=64"), Some("photo"));
+        assert_eq!(query_delegation("export"), Some("export"));
+        assert_eq!(query_delegation("export&photo"), Some("export"));
+        assert_eq!(query_delegation(""), None);
+        assert_eq!(query_delegation("download"), None);
     }
 
     #[test]

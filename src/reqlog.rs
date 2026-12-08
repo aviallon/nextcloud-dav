@@ -40,6 +40,13 @@
 //! (`routes::not_implemented_with`), carrying the reason the router computed
 //! there (e.g. `method`, `auth`, `photo`, `generated-book`). The outcome for a
 //! `501` is then `delegated(<reason>)`.
+//!
+//! # Route-class exclusions
+//!
+//! `/healthz` is probed continuously by kubelet and monitoring without
+//! authentication, so its line is emitted at `debug` level, not `info`: the
+//! INFO stream stays a record of client traffic, and an in-cluster prober
+//! cannot flood it for free.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -71,6 +78,7 @@ pub struct Delegation(pub &'static str);
 pub enum RouteClass {
     DiscoveryRoot,
     DiscoveryPrincipal,
+    CarddavHome,
     CarddavBook,
     CarddavCard,
     CarddavReport,
@@ -89,6 +97,7 @@ impl RouteClass {
         match self {
             RouteClass::DiscoveryRoot => "discovery-root",
             RouteClass::DiscoveryPrincipal => "discovery-principal",
+            RouteClass::CarddavHome => "carddav-home",
             RouteClass::CarddavBook => "carddav-book",
             RouteClass::CarddavCard => "carddav-card",
             RouteClass::CarddavReport => "carddav-report",
@@ -140,10 +149,11 @@ pub fn classify(method: &str, path: &str, is_probe: bool) -> RouteClass {
                 return RouteClass::CarddavReport;
             }
             // segments[0] is "addressbooks", so:
-            //   [addressbooks, users, <user>]               -> home (no dedicated class) (len 3)
-            //   [addressbooks, users, <user>, <book>]       -> book                      (len 4)
-            //   [addressbooks, users, <user>, <book>, <card>] -> card                    (len 5+)
+            //   [addressbooks, users, <user>]                 -> home (len 3)
+            //   [addressbooks, users, <user>, <book>]         -> book (len 4)
+            //   [addressbooks, users, <user>, <book>, <card>] -> card (len 5+)
             match segments.len() {
+                3 => RouteClass::CarddavHome,
                 4 => RouteClass::CarddavBook,
                 n if n >= 5 => RouteClass::CarddavCard,
                 _ => RouteClass::Other,
@@ -263,7 +273,15 @@ pub async fn request_log(request: Request<Body>, next: axum::middleware::Next) -
     let start = std::time::Instant::now();
     let response = next.run(request).await;
     let latency = start.elapsed();
-    log::info!("{}", build_line(&meta, &response, latency));
+    let line = build_line(&meta, &response, latency);
+    // `/healthz` is probed continuously without authentication: keep its line
+    // out of the INFO stream (see the module docs) so probes cannot flood the
+    // request log from inside the cluster.
+    if classify(&meta.method, &meta.path, meta.is_probe) == RouteClass::Health {
+        log::debug!("{line}");
+    } else {
+        log::info!("{line}");
+    }
     response
 }
 
@@ -360,12 +378,19 @@ mod tests {
                 RouteClass::FallbackProbe,
             ),
             ("GET", "/something/else", false, RouteClass::Other),
-            // The address-book home has no dedicated class in the taxonomy.
+            // The address-book home has its own class: the native-vs-delegated
+            // flip must be measurable from the log alone.
             (
                 "PROPFIND",
                 "/remote.php/dav/addressbooks/users/alice/",
                 false,
-                RouteClass::Other,
+                RouteClass::CarddavHome,
+            ),
+            (
+                "PROPFIND",
+                "/remote.php/dav/addressbooks/users/alice",
+                false,
+                RouteClass::CarddavHome,
             ),
         ];
         for (method, path, probe, expected) in cases {

@@ -80,6 +80,11 @@ async fn served_handler() -> Response {
 
 fn app() -> Router {
     Router::new()
+        .route("/healthz", any(served_handler))
+        .route(
+            "/remote.php/dav/addressbooks/users/alice",
+            any(served_handler),
+        )
         .route(
             "/remote.php/dav/addressbooks/users/alice/contacts",
             any(delegating_handler),
@@ -197,5 +202,36 @@ async fn logs_outcome_reason_and_redacts_secrets() {
     assert!(
         !line.contains(&format!("requesttoken={SENTINEL}")),
         "{line}"
+    );
+
+    // Phase 3: the address-book home is logged as its own route class, so the
+    // native-vs-delegated flip is measurable from the log alone.
+    let request = Request::builder()
+        .method("PROPFIND")
+        .uri("/remote.php/dav/addressbooks/users/alice/")
+        .body(Body::empty())
+        .unwrap();
+    let _ = app.clone().oneshot(request).await.unwrap();
+    let lines = drain_lines();
+    assert_eq!(lines.len(), 1, "one line per request: {lines:?}");
+    assert!(
+        lines[0].contains("route=carddav-home"),
+        "home not classified: {}",
+        lines[0]
+    );
+
+    // Phase 4: `/healthz` is probed continuously without auth — its line goes
+    // to debug, so the INFO stream (what this capture logger sees) stays free
+    // of probe noise.
+    let request = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .body(Body::empty())
+        .unwrap();
+    let _ = app.oneshot(request).await.unwrap();
+    let lines = drain_lines();
+    assert!(
+        lines.is_empty(),
+        "/healthz must not produce an INFO line: {lines:?}"
     );
 }
