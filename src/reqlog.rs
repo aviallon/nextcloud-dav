@@ -6,25 +6,32 @@
 //! One structured line per request, emitted on the existing logger (stdout via
 //! `env_logger`) when the response is complete. The line carries only the
 //! fields the design specifies — method, route class, outcome, HTTP status,
-//! latency and the request URI (path + query, truncated) — so it is safe to
-//! leave at `INFO` forever:
+//! latency, the request path (truncated) and the sorted query parameter
+//! NAMES (`query_keys=…`) — so it is safe to leave at `INFO` forever:
 //!
 //! ```text
 //! dav-request method=PROPFIND route=carddav-book outcome=served status=207 latency_ms=0.4 uri=/remote.php/dav/addressbooks/users/alice/contacts/
 //! dav-request method=MKCOL route=carddav-book outcome=delegated(method) status=501 latency_ms=0.1 uri=/remote.php/dav/addressbooks/users/alice/contacts
-//! dav-request method=GET route=files-listing outcome=refused(404) status=404 latency_ms=0.2 uri=/remote.php/dav/files/alice/nope
+//! dav-request method=GET route=files-listing outcome=refused(404) status=404 latency_ms=0.2 uri=/remote.php/dav/files/alice/nope query_keys=photo
 //! ```
 //!
 //! # Redaction (hard constraint)
 //!
 //! The line is built by [`build_line`] from a [`RequestMeta`] captured by
-//! [`extract`]. [`extract`] reads **only** the request method, the request URI
-//! (path + query) and the fixed fallback-probe marker header; [`build_line`]
-//! additionally reads only the response status and the [`Delegation`] reason
-//! extension. Neither ever touches the `Authorization` header, `Cookie`
-//! headers, token hashes, request bodies, or vCard/event payloads, so none of
-//! those can reach the log. The probe marker is read solely to pick the route
-//! class and is not itself logged.
+//! [`extract`]. [`extract`] reads **only** the request method, the request
+//! URI path, the query parameter **names** and the fixed fallback-probe
+//! marker header; [`build_line`] additionally reads only the response status
+//! and the [`Delegation`] reason extension. Neither ever touches the
+//! `Authorization` header, `Cookie` headers, token hashes, request bodies,
+//! or vCard/event payloads, so none of those can reach the log. The probe
+//! marker is read solely to pick the route class and is not itself logged.
+//!
+//! Query **values** never reach the line either: the sidecar itself reads
+//! `requesttoken` out of the query and decrypts it as the session CSRF
+//! credential (`src/auth/mod.rs`, `src/auth/session.rs`), so on the
+//! session-cookie path the query string is a credential carrier. Names are
+//! not secrets; values are — and a truncated value would leak a prefix that
+//! looks complete.
 //!
 //! # Delegation reasons
 //!
@@ -39,7 +46,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use std::time::Duration;
 
-/// Truncation limit for the logged URI (path + query), in characters.
+/// Truncation limit for the logged path and for the joined `query_keys`
+/// field, in characters.
 const URI_LIMIT: usize = 200;
 
 /// The marker header the sidecar's own PHP-fallback probe carries
@@ -158,18 +166,41 @@ pub fn outcome(status: StatusCode, delegation: Option<&str>) -> String {
     }
 }
 
-/// Builds the request URI (path + query) for the log line, truncated to
-/// [`URI_LIMIT`] characters on a character boundary.
-fn format_uri(path: &str, query: Option<&str>) -> String {
-    let mut uri = path.to_string();
-    if let Some(query) = query.filter(|q| !q.is_empty()) {
-        uri.push('?');
-        uri.push_str(query);
+/// `text` truncated to [`URI_LIMIT`] characters on a character boundary,
+/// marked with a trailing `…` when it was cut — a silently cut field is
+/// indistinguishable from a complete one.
+fn truncate(text: &str) -> String {
+    if text.chars().count() > URI_LIMIT {
+        format!("{}…", text.chars().take(URI_LIMIT).collect::<String>())
+    } else {
+        text.to_string()
     }
-    if uri.chars().count() > URI_LIMIT {
-        uri = uri.chars().take(URI_LIMIT).collect();
-    }
-    uri
+}
+
+/// The sorted, de-duplicated query parameter **names** of a query string —
+/// never the values.
+///
+/// The sidecar itself reads `requesttoken` out of the query and decrypts it
+/// as the session CSRF credential (`src/auth/mod.rs`, `src/auth/session.rs`),
+/// so on the session-cookie path the query string carries a live credential.
+/// Names are not secrets; values are, and a truncated value would leak a
+/// prefix that looks complete. Names are logged exactly as they arrive on
+/// the wire (percent-encoded): `httparse` guarantees they carry no control
+/// characters, so they cannot break the line.
+fn query_key_names(query: Option<&str>) -> Vec<String> {
+    let mut keys: Vec<String> = match query {
+        Some(query) => query
+            .split('&')
+            .filter_map(|pair| {
+                let key = pair.split('=').next().unwrap_or_default();
+                (!key.is_empty()).then(|| key.to_string())
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// The request fields the logger needs, captured before the request body is
@@ -179,10 +210,12 @@ fn format_uri(path: &str, query: Option<&str>) -> String {
 #[derive(Debug, Clone)]
 pub struct RequestMeta {
     method: String,
-    /// The path without the query, used for route classification.
+    /// The path without the query, used for route classification and the
+    /// logged `uri=` field.
     path: String,
-    /// The path + query, truncated, used in the log line.
-    uri: String,
+    /// The sorted, de-duplicated query parameter names for the logged
+    /// `query_keys=` field. Values are never captured.
+    query_keys: Vec<String>,
     is_probe: bool,
 }
 
@@ -192,7 +225,7 @@ pub fn extract(request: &Request<Body>) -> RequestMeta {
     RequestMeta {
         method: request.method().as_str().to_string(),
         path: uri.path().to_string(),
-        uri: format_uri(uri.path(), uri.query()),
+        query_keys: query_key_names(uri.query()),
         is_probe: request.headers().contains_key(FALLBACK_PROBE_HEADER),
     }
 }
@@ -208,14 +241,19 @@ pub fn build_line(meta: &RequestMeta, response: &Response, latency: Duration) ->
     let delegation = response.extensions().get::<Delegation>().map(|d| d.0);
     let outcome = outcome(response.status(), delegation);
     let latency_ms = latency.as_secs_f64() * 1000.0;
-    format!(
+    let mut line = format!(
         "dav-request method={} route={} outcome={} status={} latency_ms={latency_ms:.1} uri={}",
         meta.method,
         route.as_str(),
         outcome,
         response.status().as_u16(),
-        meta.uri
-    )
+        truncate(&meta.path)
+    );
+    if !meta.query_keys.is_empty() {
+        line.push_str(" query_keys=");
+        line.push_str(&truncate(&meta.query_keys.join(",")));
+    }
+    line
 }
 
 /// The axum middleware: captures the redaction-safe request fields, times the
@@ -356,15 +394,43 @@ mod tests {
     }
 
     #[test]
-    fn uri_is_path_plus_query_and_truncated() {
-        let long_query = "x".repeat(300);
-        let uri = format_uri("/remote.php/dav/files/alice/", Some(&long_query));
-        assert_eq!(uri.chars().count(), URI_LIMIT);
-        assert!(uri.starts_with("/remote.php/dav/files/alice/?xxx"));
+    fn query_keys_are_sorted_names_only_and_truncation_is_marked() {
+        // The values never enter the meta: only the names, sorted and
+        // de-duplicated, exactly as they arrive on the wire.
+        let keys = query_key_names(Some("z=1&a=2&Z=3&a=4&flag&empty="));
+        assert_eq!(keys, vec!["Z", "a", "empty", "flag", "z"]);
+        assert!(query_key_names(None).is_empty());
+        assert!(query_key_names(Some("")).is_empty());
+        // A bare name (no `=`) is a key; an empty key is dropped.
+        assert_eq!(query_key_names(Some("=v&keep")), vec!["keep"]);
 
-        assert_eq!(format_uri("/a", None), "/a");
-        assert_eq!(format_uri("/a", Some("")), "/a");
-        assert_eq!(format_uri("/a", Some("b=1")), "/a?b=1");
+        // Truncation is marked, so a cut field is not mistaken for a whole one.
+        let long = "x".repeat(URI_LIMIT + 50);
+        let cut = truncate(&long);
+        assert_eq!(cut.chars().count(), URI_LIMIT + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate("short"), "short");
+    }
+
+    #[test]
+    fn query_values_never_reach_the_line() {
+        // `requesttoken` is the session credential the sidecar itself
+        // decrypts (src/auth/mod.rs, src/auth/session.rs): the line may carry
+        // the key names, never the values — not even a truncated prefix.
+        let request = request_with(
+            "GET",
+            "/remote.php/dav/files/alice/?requesttoken=SENTINEL-QUERY-SECRET-9f3a1c&photo",
+            &[],
+        );
+        let response = response_with(StatusCode::OK, None);
+        let line = build_line(&extract(&request), &response, Duration::from_millis(1));
+        assert!(
+            line.contains("query_keys=photo,requesttoken"),
+            "key names missing or unsorted: {line}"
+        );
+        assert!(line.contains("uri=/remote.php/dav/files/alice/"), "{line}");
+        assert!(!line.contains("SENTINEL"), "query value leaked: {line}");
+        assert!(!line.contains("9f3a1c"), "query value suffix leaked: {line}");
     }
 
     #[test]
@@ -431,11 +497,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_reads_only_method_uri_and_probe_marker() {
-        // extract() must not surface any header value beyond the probe marker.
+    fn extract_reads_only_method_path_query_names_and_probe_marker() {
+        // extract() must not surface any header value beyond the probe marker,
+        // and must not capture a query value at all.
         let request = request_with(
             "GET",
-            "/remote.php/dav/files/alice/?q=1",
+            "/remote.php/dav/files/alice/?q=LEAK-ME-VALUE",
             &[
                 ("Authorization", "Bearer LEAK-ME"),
                 ("Cookie", "LEAF-ME-TOO"),
@@ -444,11 +511,12 @@ mod tests {
         let meta = extract(&request);
         assert_eq!(meta.method, "GET");
         assert_eq!(meta.path, "/remote.php/dav/files/alice/");
-        assert_eq!(meta.uri, "/remote.php/dav/files/alice/?q=1");
+        assert_eq!(meta.query_keys, vec!["q"]);
         assert!(!meta.is_probe);
         // Neither secret appears in any captured field.
-        let joined = format!("{}{}{}", meta.method, meta.path, meta.uri);
+        let joined = format!("{}{}{:?}", meta.method, meta.path, meta.query_keys);
         assert!(!joined.contains("LEAK-ME"));
         assert!(!joined.contains("LEAF-ME-TOO"));
+        assert!(!joined.contains("LEAK-ME-VALUE"));
     }
 }

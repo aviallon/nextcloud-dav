@@ -11,7 +11,12 @@
 //!      extension actually reach the middleware?);
 //!   3. a request carrying `Authorization` / `Cookie` secrets produces lines
 //!      containing none of them — end-to-end redaction through the real
-//!      middleware, not just the line builder.
+//!      middleware, not just the line builder;
+//!   4. a request carrying a secret in the QUERY STRING (`requesttoken` is
+//!      the session credential the sidecar itself decrypts) produces a line
+//!      containing neither the value nor any prefix of it — only the sorted
+//!      query KEY names. The positive control (the key names ARE logged) is
+//!      what keeps "filtered" from being confused with "never looked at".
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -47,6 +52,21 @@ fn init_logger() {
     });
 }
 
+/// Take the captured `dav-request` lines so far and clear the buffer, so
+/// each phase of the test asserts on its own requests only (the phases run
+/// sequentially inside one test function because the capture buffer is a
+/// process-wide static).
+fn drain_lines() -> Vec<String> {
+    let mut lines = LINES.lock().unwrap();
+    let dav: Vec<String> = lines
+        .iter()
+        .filter(|l| l.contains("dav-request"))
+        .cloned()
+        .collect();
+    lines.clear();
+    dav
+}
+
 /// Mirrors `routes::not_implemented_with("method")`: a 501 carrying the reason.
 async fn delegating_handler() -> Response {
     let mut response = (StatusCode::NOT_IMPLEMENTED, "delegated to PHP\n").into_response();
@@ -73,6 +93,13 @@ async fn logs_outcome_reason_and_redacts_secrets() {
     init_logger();
     let app = app();
 
+    // Phase 1: header-borne secrets. `requesttoken` is the session CSRF
+    // credential the sidecar itself reads out of the query and decrypts
+    // (src/auth/mod.rs, src/auth/session.rs), so phase 3 below plants one in
+    // the QUERY STRING as well: the line may carry the key names, never the
+    // values — and truncation must not leak a prefix that looks complete.
+    // Phases run sequentially in this one test because the capture buffer is
+    // a process-wide static.
     use base64::Engine;
     let secret = "SUPER-SECRET-APP-PASSWORD-xyz";
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("aviallon:{secret}"));
@@ -97,15 +124,9 @@ async fn logs_outcome_reason_and_redacts_secrets() {
         .header("Authorization", format!("Bearer {secret}"))
         .body(Body::empty())
         .unwrap();
-    let _ = app.oneshot(request).await.unwrap();
+    let _ = app.clone().oneshot(request).await.unwrap();
 
-    let lines: Vec<String> = LINES
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|l| l.contains("dav-request"))
-        .cloned()
-        .collect();
+    let lines = drain_lines();
     assert_eq!(lines.len(), 2, "one line per request: {lines:?}");
 
     // The delegated request names the reason the handler attached.
@@ -139,4 +160,42 @@ async fn logs_outcome_reason_and_redacts_secrets() {
         );
         assert!(!line.contains(&basic), "basic auth leaked: {line}");
     }
+
+    // Phase 2: a secret planted in the QUERY STRING. The logged line must
+    // carry the sorted query KEY names (positive control: the query was seen,
+    // so "filtered" cannot be confused with "never read") and neither the
+    // sentinel value nor any prefix of it.
+    const SENTINEL: &str = "SENTINEL-QUERY-SECRET-9f3a1c";
+    let request = Request::builder()
+        .method("PROPFIND")
+        .uri(format!(
+            "/remote.php/dav/files/alice/?requesttoken={SENTINEL}&access_token={SENTINEL}&photo"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let _ = app.clone().oneshot(request).await.unwrap();
+
+    let lines = drain_lines();
+    assert_eq!(lines.len(), 1, "one line per request: {lines:?}");
+    let line = &lines[0];
+    assert!(
+        line.contains("query_keys=access_token,photo,requesttoken"),
+        "query key names missing or unsorted: {line}"
+    );
+    assert!(
+        line.contains("uri=/remote.php/dav/files/alice/"),
+        "path missing: {line}"
+    );
+    // No value, nor any prefix of one, appears anywhere in the line.
+    for prefix_len in [SENTINEL.len(), SENTINEL.len() / 2, 8] {
+        let prefix = &SENTINEL[..prefix_len];
+        assert!(
+            !line.contains(prefix),
+            "query value prefix {prefix:?} leaked: {line}"
+        );
+    }
+    assert!(
+        !line.contains(&format!("requesttoken={SENTINEL}")),
+        "{line}"
+    );
 }
