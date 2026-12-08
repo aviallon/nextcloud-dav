@@ -977,66 +977,23 @@ async fn handle_propfind(
             // app-generated collections (`UserAddressBooks::getChildren()`).
             // Production nginx still replays the home to PHP until the location
             // flip; this handler is the sidecar's own listing.
-            let ctx = caller_context(state, parsed, user).await?;
-            responses.push(build_response(
-                &collection_href(href),
-                NodeData::Home,
-                &ctx,
-                &request.props,
-            ));
-            if depth >= 1 {
-                let base = context_of(parsed);
-                // Owned + shared books, in PHP's listing order (owned first,
-                // then shared rows by id) — `CardDavBackend::getAddressBooks
-                // ForUser()` through `visible_books()`.
-                let caller = principal(user);
-                let groups = state.db.group_principals(user).await?;
-                let books = state.db.visible_books(&caller, &groups).await?;
-                for book in &books {
-                    let book_href = format!("{href}/{}", encode_path_segment(&book.wire_uri));
-                    let mut bctx = book_context(state, parsed, user, book).await?;
-                    bctx.groups = requested_groups(&request.props, &book.book, &state.db).await?;
-                    responses.push(build_response(
-                        &collection_href(&book_href),
-                        NodeData::Book(book),
-                        &bctx,
-                        &request.props,
-                    ));
-                }
-                // The system address book, when the `dav` app exposes it and
-                // its row exists (gated synthetic node).
-                if let Some(synctoken) = system_book_synctoken(state).await? {
-                    let dav_l10n =
-                        DavL10n::resolve(&state.db, &state.config, user, accept_language).await;
-                    let synth = system_book_synthetic(synctoken, &dav_l10n, &base);
-                    let sys_href = format!("{href}/{}", encode_path_segment(SYSTEM_BOOK_URI));
-                    responses.push(build_response(
-                        &collection_href(&sys_href),
-                        NodeData::Synthetic(&synth),
-                        &ctx,
-                        &request.props,
-                    ));
-                }
-                // The contactsinteraction recent book, when that app is enabled
-                // instance-wide (gated synthetic node).
-                if contactsinteraction_enabled(state).await? {
-                    let ci_l10n = DavL10n::resolve_app(
-                        CONTACTSINTERACTION_APP,
-                        &state.db,
-                        &state.config,
-                        user,
-                        accept_language,
-                    )
-                    .await;
-                    let last_contact = state.db.recent_contact_last_modified(user).await?;
-                    let synth = recent_book_synthetic(&ci_l10n, last_contact, &base, user);
-                    let rec_href = format!("{href}/{}", encode_path_segment(RECENT_BOOK_URI));
-                    responses.push(build_response(
-                        &collection_href(&rec_href),
-                        NodeData::Synthetic(&synth),
-                        &ctx,
-                        &request.props,
-                    ));
+            //
+            // Fail-safe posture: every database read inside `home_listing` is
+            // a dependency of the listing. A broken or missing dependency (a
+            // dropped `oc_recent_contact` table, an unreadable `oc_appconfig`)
+            // must not 500 the listing — and answering without a node whose
+            // backing read failed would be a silently short, wrong listing.
+            // So any dependency error delegates the whole home to PHP (501),
+            // which serves it natively. The same wrap covers any dependency
+            // this handler grows: anything added inside `home_listing` is
+            // delegated on error by construction.
+            match home_listing(state, parsed, user, href, depth, accept_language, &request.props)
+                .await
+            {
+                Ok(listing) => responses.extend(listing),
+                Err(error) => {
+                    log::warn!("address-book home listing dependency failed, delegating to PHP: {error}");
+                    return Ok(not_implemented_with("dependency"));
                 }
             }
         }
@@ -1093,6 +1050,84 @@ async fn handle_propfind(
         sync_token: None,
     };
     Ok(xml_response(StatusCode::MULTI_STATUS, multistatus.to_xml()))
+}
+
+/// Builds the responses of the native address-book home listing: the home
+/// node plus, at Depth >= 1, the caller's owned and shared books and the two
+/// app-generated collections. Every database read inside is a dependency of
+/// the listing — the caller turns any error into a 501 delegation (see the
+/// `DavTarget::Home` arm), never a 500 and never a partial listing.
+async fn home_listing(
+    state: &AppState,
+    parsed: &ParsedPath,
+    user: &str,
+    href: &str,
+    depth: i64,
+    accept_language: Option<&str>,
+    props: &PropList,
+) -> Result<Vec<DavResponse>> {
+    let ctx = caller_context(state, parsed, user).await?;
+    let mut responses = vec![build_response(
+        &collection_href(href),
+        NodeData::Home,
+        &ctx,
+        props,
+    )];
+    if depth >= 1 {
+        let base = context_of(parsed);
+        // Owned + shared books, in PHP's listing order (owned first,
+        // then shared rows by id) — `CardDavBackend::getAddressBooks
+        // ForUser()` through `visible_books()`.
+        let caller = principal(user);
+        let groups = state.db.group_principals(user).await?;
+        let books = state.db.visible_books(&caller, &groups).await?;
+        for book in &books {
+            let book_href = format!("{href}/{}", encode_path_segment(&book.wire_uri));
+            let mut bctx = book_context(state, parsed, user, book).await?;
+            bctx.groups = requested_groups(props, &book.book, &state.db).await?;
+            responses.push(build_response(
+                &collection_href(&book_href),
+                NodeData::Book(book),
+                &bctx,
+                props,
+            ));
+        }
+        // The system address book, when the `dav` app exposes it and
+        // its row exists (gated synthetic node).
+        if let Some(synctoken) = system_book_synctoken(state).await? {
+            let dav_l10n = DavL10n::resolve(&state.db, &state.config, user, accept_language).await;
+            let synth = system_book_synthetic(synctoken, &dav_l10n, &base);
+            let sys_href = format!("{href}/{}", encode_path_segment(SYSTEM_BOOK_URI));
+            responses.push(build_response(
+                &collection_href(&sys_href),
+                NodeData::Synthetic(&synth),
+                &ctx,
+                props,
+            ));
+        }
+        // The contactsinteraction recent book, when that app is enabled
+        // (gated synthetic node).
+        if contactsinteraction_enabled(state).await? {
+            let ci_l10n = DavL10n::resolve_app(
+                CONTACTSINTERACTION_APP,
+                &state.db,
+                &state.config,
+                user,
+                accept_language,
+            )
+            .await;
+            let last_contact = state.db.recent_contact_last_modified(user).await?;
+            let synth = recent_book_synthetic(&ci_l10n, last_contact, &base, user);
+            let rec_href = format!("{href}/{}", encode_path_segment(RECENT_BOOK_URI));
+            responses.push(build_response(
+                &collection_href(&rec_href),
+                NodeData::Synthetic(&synth),
+                &ctx,
+                props,
+            ));
+        }
+    }
+    Ok(responses)
 }
 
 async fn requested_groups(props: &PropList, book: &AddressBook, db: &Db) -> Result<Vec<String>> {

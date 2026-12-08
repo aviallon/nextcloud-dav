@@ -67,8 +67,8 @@ const FALLBACK_PROBE_HEADER: &str = "x-nextcloud-dav-fallback";
 /// Attached by the router at each delegation decision so the request log can
 /// name the reason instead of guessing. The value is a short, fixed token
 /// (`method`, `auth`, `photo`, `export`, `generated-book`, `writes-disabled`,
-/// `report`, `fallback-probe`, `depth`, `target`, `propfind`, `unspecified`);
-/// it never carries request data.
+/// `report`, `fallback-probe`, `depth`, `target`, `propfind`, `dependency`,
+/// `unspecified`); it never carries request data.
 #[derive(Debug, Clone)]
 pub struct Delegation(pub &'static str);
 

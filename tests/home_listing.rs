@@ -511,6 +511,47 @@ async fn system_book_is_gated_on_exposed_config_and_row() {
 }
 
 #[tokio::test]
+async fn home_delegates_when_a_dependency_table_is_broken() {
+    // A broken or missing `oc_recent_contact` table must not 500 the whole
+    // home listing, and must not produce a silently short listing that
+    // quietly omits the recent book: the home handler's fail-safe posture is
+    // to delegate the entire listing (501) so nginx replays it to PHP.
+    let env = env_or_skip!();
+    env.seed_user(ALICE, Some("Alice A")).await;
+    env.seed_addressbook("principals/users/alice", "contacts", Some("C"), None, 1)
+        .await;
+    env.seed_addressbook("principals/system/system", "system", Some("S"), None, 304)
+        .await;
+    env.seed_appconfig("contactsinteraction", "enabled", "yes").await;
+    env.seed_recent_contact(ALICE, SYSTEM_TS).await;
+    env.seed_token(ALICE, ALICE, PASSWORD, 1, 2).await;
+    let app = env.app_shared();
+
+    // Sanity: with the table intact the listing is native and complete
+    // (home + owned book + system book + recent book).
+    let resp = propfind(&app, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(resp.status, 207, "healthy listing: {}", resp.text());
+    let hrefs = hrefs(&doc(&resp.body));
+    assert_eq!(hrefs.len(), 4, "healthy listing hrefs: {hrefs:?}");
+    assert!(hrefs.iter().any(|h| h.contains("contactsinteraction--recent")));
+
+    // Break the dependency the way a failed migration or a dropped table
+    // would.
+    sqlx::query("DROP TABLE oc_recent_contact")
+        .execute(env.pool())
+        .await
+        .unwrap();
+
+    let resp = propfind(&app, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(
+        resp.status,
+        501,
+        "a broken dependency must delegate (501), not 500 and not a partial 207: {}",
+        resp.text()
+    );
+}
+
+#[tokio::test]
 async fn depth_header_parity_with_sabre() {
     // Sabre's `Server::getHTTPDepth(1)` (CorePlugin.php:321, Server.php:590-609)
     // with Nextcloud's depth-infinity enabled (Connector/Sabre/Server.php:54):
