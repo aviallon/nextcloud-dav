@@ -70,7 +70,23 @@ source. The differential harness normalises this by stripping `W/`.
 
 **`photo-delegated` / `export-delegated`** — `?photo` needs appdata files and
 image processing; `?export` re-serialises the collection. Both answer `501`
-and are replayed to PHP by nginx (`error_page 501`).
+and are replayed to PHP by nginx (`error_page 501`), each under its own
+logged delegation token (`delegated(photo)` / `delegated(export)`).
+
+**Home `Depth` handling (parity, not a divergence)** — the native home listing
+answers `Depth: 0` and `Depth: 1` natively and treats a missing or
+unparseable header as Sabre's default (`getHTTPDepth(1)`,
+`CorePlugin.php:321`). `Depth: infinity` and any digit ≥ 2 ask for more
+recursion than the sidecar models (Nextcloud enables depth-infinity,
+`Connector/Sabre/Server.php:54`), so they answer `501` and are replayed to
+PHP rather than answered with a silently short 207 — correct-but-slow beats
+a truncated listing a syncing client could prune against.
+
+**Home dependency failures (`delegated(dependency)`)** — every database read
+inside the native home listing is a dependency of the listing. A broken or
+missing dependency (e.g. a dropped `oc_recent_contact` table) logs a warning
+and delegates the whole home to PHP (`501`) instead of answering a 500 or a
+silently partial listing; anything added to the listing inherits the posture.
 
 ### Routing
 
@@ -79,8 +95,12 @@ home listing natively: the home node, the owned and shared `oc_dav_shares`
 books, and the two app-generated collections (`z-server-generated--system`,
 `z-app-generated--contactsinteraction--recent`) as fixed synthetic nodes whose
 properties are reproduced from a live capture (`tests/captures/ab-home/`).
-Production nginx still routes the home to PHP until the location flip, which is
-orchestrated separately in INFRA.
+The listed books and cards advertise PHP's full `supported-report-set`
+(nine reports on a book, eight on a card — the same plugin merge
+`CorePlugin.php:777-784` performs, in PHP's order; reports the sidecar does
+not run itself answer `501` and are replayed to PHP, so advertising them is
+honest). Production nginx still routes the home to PHP until the location
+flip, which is orchestrated separately in INFRA.
 
 **`shared-books-php` / `contactsinteraction-php`** — the sidecar now serves
 owned, user-shared and database-group-shared `oc_dav_shares` books through a
