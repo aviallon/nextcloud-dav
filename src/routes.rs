@@ -89,6 +89,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/remote.php/dav/files", any(dispatch_files))
         .route("/remote.php/dav/files/{*rest}", any(dispatch_files))
         .with_state(state)
+        // Per-request observability: one redaction-safe structured line per
+        // request at completion (see `crate::reqlog`).
+        .layer(axum::middleware::from_fn(crate::reqlog::request_log))
 }
 
 async fn healthz() -> Response {
@@ -235,7 +238,7 @@ async fn handle_calendars(state: Arc<AppState>, request: Request) -> Result<Resp
     // capability headers, the object GETs and the whole write path.
     let method = request.method().as_str().to_string();
     if method != "PROPFIND" && method != "REPORT" {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("method"));
     }
 
     let path = request.uri().path().to_string();
@@ -244,7 +247,7 @@ async fn handle_calendars(state: Arc<AppState>, request: Request) -> Result<Resp
     let parsed = crate::calendars::parse_calendars_path(&path);
     match parsed.target {
         crate::calendars::CalendarsTarget::NotFound => return Ok(Error::NotFound.into_response()),
-        crate::calendars::CalendarsTarget::Delegated => return Ok(not_implemented()),
+        crate::calendars::CalendarsTarget::Delegated => return Ok(not_implemented_with("target")),
         _ => {}
     }
 
@@ -264,7 +267,7 @@ async fn handle_calendars(state: Arc<AppState>, request: Request) -> Result<Resp
     .await
     {
         AuthOutcome::User(user) => user,
-        AuthOutcome::Delegate => return Ok(not_implemented()),
+        AuthOutcome::Delegate => return Ok(not_implemented_with("auth")),
         AuthOutcome::Error(error) => return Ok(auth_error_response(error)),
     };
 
@@ -275,7 +278,7 @@ async fn handle_calendars(state: Arc<AppState>, request: Request) -> Result<Resp
                 StatusCode::MULTI_STATUS,
                 multistatus.to_xml_caldav(),
             )),
-            crate::calendars::ReportOutcome::Delegated => Ok(not_implemented()),
+            crate::calendars::ReportOutcome::Delegated => Ok(not_implemented_with("report")),
             crate::calendars::ReportOutcome::InvalidSyncToken => {
                 Ok(dav_error::invalid_sync_token())
             }
@@ -311,7 +314,7 @@ async fn handle_calendars(state: Arc<AppState>, request: Request) -> Result<Resp
             StatusCode::MULTI_STATUS,
             multistatus.to_xml_caldav(),
         )),
-        None => Ok(not_implemented()),
+        None => Ok(not_implemented_with("propfind")),
     }
 }
 
@@ -319,12 +322,12 @@ async fn handle_discovery(state: Arc<AppState>, request: Request) -> Result<Resp
     // Every non-PROPFIND method (OPTIONS included) is delegated before touching
     // credentials: PHP owns the DAV/Allow capability headers and the write path.
     if request.method().as_str() != "PROPFIND" {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("method"));
     }
     // The sidecar's own PHP-fallback probe must not recurse through the root
     // route; delegate it so nginx replays it to PHP (see `php::FALLBACK_HEADER`).
     if request.headers().contains_key(crate::php::FALLBACK_HEADER) {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("fallback-probe"));
     }
 
     let path = request.uri().path().to_string();
@@ -337,13 +340,13 @@ async fn handle_discovery(state: Arc<AppState>, request: Request) -> Result<Resp
         crate::discovery::DiscoveryTarget::NotFound => return Ok(Error::NotFound.into_response()),
         // The principal collection listings and the other principal children
         // are PHP's: delegate so nginx replays the request.
-        crate::discovery::DiscoveryTarget::Delegated => return Ok(not_implemented()),
+        crate::discovery::DiscoveryTarget::Delegated => return Ok(not_implemented_with("target")),
         _ => {}
     }
     // Only Depth 0 is served; Depth 1 on the root lists every collection and on
     // the principal collection lists every user, so both are delegated.
     if parse_depth(&headers) != 0 {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("depth"));
     }
 
     let target_user = match &parsed.target {
@@ -361,7 +364,7 @@ async fn handle_discovery(state: Arc<AppState>, request: Request) -> Result<Resp
     .await
     {
         AuthOutcome::User(user) => user,
-        AuthOutcome::Delegate => return Ok(not_implemented()),
+        AuthOutcome::Delegate => return Ok(not_implemented_with("auth")),
         AuthOutcome::Error(error) => return Ok(auth_error_response(error)),
     };
 
@@ -379,7 +382,7 @@ async fn handle_discovery(state: Arc<AppState>, request: Request) -> Result<Resp
                 multistatus.to_xml_with(namespaces),
             ))
         }
-        None => Ok(not_implemented()),
+        None => Ok(not_implemented_with("propfind")),
     }
 }
 
@@ -387,7 +390,7 @@ async fn handle_files(state: Arc<AppState>, request: Request) -> Result<Response
     // Every non-PROPFIND method is delegated before touching credentials: PHP
     // owns OPTIONS discovery and the whole write path for files.
     if request.method().as_str() != "PROPFIND" {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("method"));
     }
 
     let path = request.uri().path().to_string();
@@ -408,7 +411,7 @@ async fn handle_files(state: Arc<AppState>, request: Request) -> Result<Response
     .await
     {
         AuthOutcome::User(user) => user,
-        AuthOutcome::Delegate => return Ok(not_implemented()),
+        AuthOutcome::Delegate => return Ok(not_implemented_with("auth")),
         AuthOutcome::Error(error) => return Ok(auth_error_response(error)),
     };
 
@@ -437,7 +440,7 @@ async fn handle_files(state: Arc<AppState>, request: Request) -> Result<Response
             StatusCode::MULTI_STATUS,
             multistatus.to_xml_files(),
         )),
-        None => Ok(not_implemented()),
+        None => Ok(not_implemented_with("propfind")),
     }
 }
 
@@ -529,7 +532,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
     .await
     {
         AuthOutcome::User(user) => user,
-        AuthOutcome::Delegate => return Ok(not_implemented()),
+        AuthOutcome::Delegate => return Ok(not_implemented_with("auth")),
         AuthOutcome::Error(error) => return Ok(auth_error_response(error)),
     };
 
@@ -539,12 +542,12 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
 
     if let Some(method) = unsupported_method(&method) {
         log::debug!("{method} {path} -> 501 (nginx fallback)");
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("method"));
     }
 
     // `?photo` / `?export` need PHP's appdata files and are delegated.
     if query_requires_php(&query) {
-        return Ok(not_implemented());
+        return Ok(not_implemented_with("query"));
     }
 
     let target = parsed.target.clone();
@@ -565,7 +568,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                     let depth = parse_depth(&headers);
                     handle_propfind(&state, &parsed, &target_user, &href, depth, &body).await
                 }
-                _ => Ok(not_implemented()),
+                _ => Ok(not_implemented_with("method")),
             }
         }
         DavTarget::Book {
@@ -577,7 +580,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 return Ok(Error::NotFound.into_response());
             }
             if is_delegated_book_uri(book_uri) {
-                return Ok(not_implemented());
+                return Ok(not_implemented_with("generated-book"));
             }
             let target_user = target_user.clone();
             let book_uri = book_uri.clone();
@@ -601,7 +604,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                     )
                     .await
                 }
-                _ => Ok(not_implemented()),
+                _ => Ok(not_implemented_with("method")),
             }
         }
         DavTarget::Card {
@@ -614,7 +617,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 return Ok(Error::NotFound.into_response());
             }
             if is_delegated_book_uri(book_uri) {
-                return Ok(not_implemented());
+                return Ok(not_implemented_with("generated-book"));
             }
             let target_user = target_user.clone();
             let book_uri = book_uri.clone();
@@ -626,7 +629,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 }
                 "PUT" => {
                     if !state.native_writes {
-                        return Ok(not_implemented());
+                        return Ok(not_implemented_with("writes-disabled"));
                     }
                     put_card(
                         &state,
@@ -641,7 +644,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 }
                 "DELETE" => {
                     if !state.native_writes {
-                        return Ok(not_implemented());
+                        return Ok(not_implemented_with("writes-disabled"));
                     }
                     delete_card(&state, &target_user, &book_uri, &card_uri, &headers).await
                 }
@@ -663,7 +666,7 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                     )
                     .await
                 }
-                _ => Ok(not_implemented()),
+                _ => Ok(not_implemented_with("method")),
             }
         }
     }
@@ -772,12 +775,22 @@ fn unauthorized() -> Response {
     Error::Unauthorized.into_response()
 }
 
-fn not_implemented() -> Response {
-    (
+/// Builds the `501` delegation response, carrying the reason the router
+/// computed at this decision point. The reason travels on the response as a
+/// [`crate::reqlog::Delegation`] extension so the per-request log can name it
+/// (`delegated(<reason>)`). The body and status are unchanged: nginx intercepts
+/// the `501` and replays it to PHP, and the `error-body-501` deviation pins
+/// this text.
+fn not_implemented_with(reason: &'static str) -> Response {
+    let mut response = (
         StatusCode::NOT_IMPLEMENTED,
         "This CardDAV sidecar does not implement this method; it is served by Nextcloud PHP.\n",
     )
-        .into_response()
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(crate::reqlog::Delegation(reason));
+    response
 }
 
 fn auth_error_response(error: AuthError) -> Response {
@@ -801,7 +814,7 @@ fn auth_error_response(error: AuthError) -> Response {
             .into_response(),
         // The scoped token (or another condition PHP owns) must be replayed by
         // nginx to PHP, never served by the sidecar.
-        AuthError::Delegate => not_implemented(),
+        AuthError::Delegate => not_implemented_with("auth"),
         AuthError::Upstream(message) => {
             log::warn!("authentication upstream error: {message}");
             (
@@ -1900,7 +1913,7 @@ async fn handle_report_book(
         }
         (ns, local) => {
             log::debug!("unsupported report {{{ns}}}{local}");
-            Ok(not_implemented())
+            Ok(not_implemented_with("report"))
         }
     }
 }
@@ -1980,7 +1993,7 @@ async fn handle_report_card(
             .to_xml(),
         ));
     }
-    Ok(not_implemented())
+    Ok(not_implemented_with("report"))
 }
 
 async fn handle_sync_collection(
@@ -2077,7 +2090,7 @@ fn xml_response(status: StatusCode, body: String) -> Response {
         HeaderValue::from_static("application/xml; charset=utf-8"),
     );
     // Every `xml_response` is a body the sidecar produced itself (a native
-    // multistatus). The `501` delegation path uses `not_implemented()` and must
+    // multistatus). The `501` delegation path uses `not_implemented_with()` and must
     // stay indistinguishable from PHP.
     response
         .headers_mut()
@@ -2454,6 +2467,19 @@ mod tests {
         assert!(query_requires_php("photo&size=64"));
         assert!(query_requires_php("export"));
         assert!(!query_requires_php(""));
+    }
+
+    #[test]
+    fn not_implemented_with_carries_the_delegation_reason() {
+        // The 501 must carry the reason on the response so the request log can
+        // name it; the body/status stay the PHP-replayable defaults.
+        let response = not_implemented_with("generated-book");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let delegation = response
+            .extensions()
+            .get::<crate::reqlog::Delegation>()
+            .expect("the 501 carries a delegation reason");
+        assert_eq!(delegation.0, "generated-book");
     }
 
     #[test]

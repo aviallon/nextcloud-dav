@@ -20,6 +20,7 @@ pub mod model;
 pub mod mounts;
 pub mod outbox;
 pub mod php;
+pub mod reqlog;
 pub mod routes;
 pub mod sync;
 pub mod util;
