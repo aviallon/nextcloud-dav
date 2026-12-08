@@ -415,6 +415,58 @@ async fn recent_book_is_gated_on_contactsinteraction_enabled() {
 }
 
 #[tokio::test]
+async fn recent_book_listed_under_group_restricted_enablement() {
+    // PHP's gate is app-level, not user-level: `PluginManager::populate()`
+    // iterates `AppManager::getEnabledApps()` — every app whose `enabled`
+    // app-config exists and is not 'no' — and never consults
+    // `checkAppForUser()`. A group-restricted value (a JSON group list)
+    // therefore still lists the recent book for EVERY user, and the sidecar
+    // matches that (the former `contactsinteraction-group-enablement`
+    // deviation is retired: the two now agree in every case).
+    let env = env_or_skip!();
+    env.seed_user(ALICE, Some("Alice A")).await;
+    env.seed_addressbook("principals/users/alice", "contacts", Some("C"), None, 1)
+        .await;
+    env.seed_addressbook("principals/system/system", "system", Some("S"), None, 304)
+        .await;
+    env.seed_recent_contact(ALICE, SYSTEM_TS).await;
+    env.seed_appconfig("contactsinteraction", "enabled", "[\"team\"]")
+        .await;
+    env.seed_token(ALICE, ALICE, PASSWORD, 1, 2).await;
+    let app = env.app_shared();
+
+    let resp = propfind(&app, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(resp.status, 207);
+    let doc_group = doc(&resp.body);
+    assert!(
+        hrefs(&doc_group)
+            .iter()
+            .any(|h| h.contains("contactsinteraction--recent")),
+        "group-restricted enablement must still list the recent book: {:?}",
+        hrefs(&doc_group)
+    );
+
+    // An explicit 'no' is the only disabling value: the book disappears.
+    let env2 = env_or_skip!();
+    env2.seed_user(ALICE, Some("Alice A")).await;
+    env2.seed_addressbook("principals/users/alice", "contacts", Some("C"), None, 1)
+        .await;
+    env2.seed_appconfig("contactsinteraction", "enabled", "no").await;
+    env2.seed_token(ALICE, ALICE, PASSWORD, 1, 2).await;
+    let app2 = env2.app_shared();
+    let resp2 = propfind(&app2, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(resp2.status, 207);
+    let doc_disabled = doc(&resp2.body);
+    assert!(
+        !hrefs(&doc_disabled)
+            .iter()
+            .any(|h| h.contains("contactsinteraction--recent")),
+        "enabled='no' must gate the recent book off: {:?}",
+        hrefs(&doc_disabled)
+    );
+}
+
+#[tokio::test]
 async fn system_book_is_gated_on_exposed_config_and_row() {
     let env = env_or_skip!();
     env.seed_user(ALICE, Some("Alice A")).await;

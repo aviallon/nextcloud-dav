@@ -1675,17 +1675,19 @@ async fn system_book_synctoken(state: &AppState) -> Result<Option<i64>> {
         .map(|book| book.synctoken))
 }
 
-/// True when the contactsinteraction app is enabled instance-wide
-/// (`oc_appconfig` `enabled = 'yes'`), the condition under which `PluginManager`
-/// loads its `recent` address-book provider. Group-restricted enabling (a JSON
-/// group list) is not reproduced — declared deviation.
+/// True when the contactsinteraction app is enabled, matching PHP's
+/// `AppManager::getEnabledAppsValues()` (`lib/private/App/AppManager.php:158-177`):
+/// an app is enabled when its `enabled` app-config exists and is not `'no'`.
+/// `PluginManager::populate()` (`apps/dav/lib/AppInfo/PluginManager.php:123`)
+/// iterates that list and never consults `checkAppForUser()`, so a
+/// group-restricted value (a JSON group list) still lists the recent book for
+/// EVERY user — the sidecar matches that instead of omitting it for everyone.
 async fn contactsinteraction_enabled(state: &AppState) -> Result<bool> {
     Ok(state
         .db
         .appconfig_value(CONTACTSINTERACTION_APP, "enabled")
         .await?
-        .as_deref()
-        == Some("yes"))
+        .is_some_and(|value| value != "no"))
 }
 
 /// The synthetic property table for `z-server-generated--system`. The

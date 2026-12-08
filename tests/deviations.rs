@@ -40,7 +40,6 @@ const DECLARED_IDS: &[&str] = &[
     "shared-books-group-backends",
     "shared-books-listing-order",
     "contactsinteraction-php",
-    "contactsinteraction-group-enablement",
     "bruteforce-recording-off",
     "no-event-dispatch",
     "events-queued-not-dispatched",
@@ -641,37 +640,6 @@ async fn assert_deviation(id: &str, f: &Fixture) -> Result<(), String> {
                     resp.status
                 );
             }
-        }
-        "contactsinteraction-group-enablement" => {
-            // A group-restricted `enabled` value (a JSON group list) is treated
-            // as not-enabled: the recent book is omitted from the home listing
-            // even though PHP would list it for a member of one of those groups.
-            f.env
-                .seed_appconfig("contactsinteraction", "enabled", "[\"team\"]")
-                .await;
-            let body =
-                r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
-            let resp = propfind(
-                &f.app,
-                "/remote.php/dav/addressbooks/users/alice/",
-                USER,
-                PASSWORD,
-                "1",
-                body,
-            )
-            .await;
-            ensure!(resp.status == 207, "home listing returned {}", resp.status);
-            let d = doc(&resp.body);
-            let hrefs: Vec<String> = responses(&d)
-                .iter()
-                .filter_map(|c| c.child(NS_DAV, "href").map(|h| h.text.clone()))
-                .collect();
-            ensure!(
-                !hrefs
-                    .iter()
-                    .any(|h| h.contains("contactsinteraction--recent")),
-                "recent book listed under group-restricted enablement: {hrefs:?}"
-            );
         }
         "unauthenticated-delegates" => {
             // No Authorization header at all. When a session store is configured

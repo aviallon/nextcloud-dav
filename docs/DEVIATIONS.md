@@ -37,7 +37,6 @@ Status vocabulary:
 | `shared-books-group-backends` | routing | intentional | group expansion is database-only; LDAP/circles and `hideFromCollaboration()` are invisible |
 | `shared-books-listing-order` | routing | intentional | owned books first, then shared rows ordered by id |
 | `contactsinteraction-php` | routing | accepted | app-generated books are advertised in the home listing as synthetic nodes; their own paths are still 501 → PHP |
-| `contactsinteraction-group-enablement` | routing | intentional | the recent book needs contactsinteraction enabled instance-wide; group-restricted enabling is not reproduced |
 | `bruteforce-recording-off` | auth | intentional | failed logins are not recorded by default |
 | `no-event-dispatch` | writes | intentional | a native write queues the event in `oc_dav_event_outbox`; no listener runs in the sidecar |
 | `events-queued-not-dispatched` | writes | intentional | the request returns after one committed outbox row + `pg_notify`; every effect runs in the companion PHP worker |
@@ -90,9 +89,15 @@ read-only write ACL. The system book and the `contactsinteraction` book have no
 `oc_addressbooks`/`oc_cards` rows, so the home listing models them as fixed
 synthetic nodes (reproduced from a live capture); a direct `PROPFIND` on their
 own paths, and on cards under them, still answers 501 and is replayed to PHP.
-The recent book is gated on the contactsinteraction app being enabled
-instance-wide (`enabled = 'yes'`); group-restricted enabling (a JSON group list)
-is not reproduced (`contactsinteraction-group-enablement`). The three
+The recent book is gated on the contactsinteraction app being enabled — its
+`enabled` app-config present and not `'no'`, matching
+`AppManager::getEnabledAppsValues()` (`lib/private/App/AppManager.php:158-177`),
+which `PluginManager::populate()`
+(`apps/dav/lib/AppInfo/PluginManager.php:123`) iterates without ever consulting
+`checkAppForUser()`. A group-restricted value (a JSON group list) therefore
+lists the recent book for every user in both implementations; the former
+`contactsinteraction-group-enablement` deviation is retired because the two
+agree in every case. The three
 shared-book limitations (tombstone semantics, group backends, write actor) are
 listed above.
 

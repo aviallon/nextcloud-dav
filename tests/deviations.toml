@@ -125,20 +125,10 @@ id = "contactsinteraction-php"
 area = "routing"
 status = "accepted"
 nextcloud = "The app-generated book z-app-generated--contactsinteraction--recent (and z-server-generated--system) exist as virtual collections served by PHP plugins."
-sidecar = "The home listing now advertises both as fixed synthetic nodes (the recent book gated on the contactsinteraction app being enabled instance-wide, the system book on its exposed config and row). A direct PROPFIND on either book's own path, and on cards under them, is still not modelled: the sidecar answers 501 and nginx replays it to PHP, which serves them."
+sidecar = "The home listing now advertises both as fixed synthetic nodes (the recent book gated on the contactsinteraction app being enabled — `enabled` app-config present and not 'no', matching AppManager::getEnabledAppsValues(); the system book on its exposed config and row). A direct PROPFIND on either book's own path, and on cards under them, is still not modelled: the sidecar answers 501 and nginx replays it to PHP, which serves them."
 why = "App-generated collections are produced by PHP plugins, not by rows the sidecar reads. Reproducing them in the home listing is faithful (their properties are captured); serving their own paths stays delegated rather than 404, so clients that were told about them still work."
-test = "tests/deviations.rs::every_declared_deviation_holds (id=contactsinteraction-php); tests/home_listing.rs"
-evidence = "src/routes.rs:is_delegated_book_uri, SyntheticBook; apps/dav/lib/CardDAV/Integration/ExternalAddressBook.php; apps/dav/lib/CardDAV/SystemAddressbook.php"
-
-[[deviation]]
-id = "contactsinteraction-group-enablement"
-area = "routing"
-status = "intentional"
-nextcloud = "AppManager::isEnabledForUser() reads the contactsinteraction `enabled` app-config as 'yes' (everyone) or a JSON list of group ids (members of those groups only), and PHP lists the recent address book for any user the app is enabled for."
-sidecar = "The recent book is listed only when `enabled` is exactly 'yes'. A group-restricted value (a JSON group list) is treated as not-enabled, so the sidecar's home listing omits the recent book that PHP would show to a member of one of those groups."
-why = "App-group membership spans backends the sidecar cannot see (LDAP, circles); reproducing group-restricted enabling would silently guess. Omitting the book is the safe direction — PHP still serves it on a direct request — and instance-wide enabling ('yes'), the common case, is reproduced."
-test = "tests/deviations.rs::every_declared_deviation_holds (id=contactsinteraction-group-enablement); tests/home_listing.rs::recent_book_is_gated_on_contactsinteraction_enabled"
-evidence = "src/routes.rs:contactsinteraction_enabled; lib/private/App/AppManager.php:checkAppForUser"
+test = "tests/deviations.rs::every_declared_deviation_holds (id=contactsinteraction-php); tests/home_listing.rs::recent_book_listed_under_group_restricted_enablement"
+evidence = "src/routes.rs:is_delegated_book_uri, SyntheticBook, contactsinteraction_enabled; apps/dav/lib/CardDAV/Integration/ExternalAddressBook.php; apps/dav/lib/CardDAV/SystemAddressbook.php; lib/private/App/AppManager.php:158-177; apps/dav/lib/AppInfo/PluginManager.php:123"
 
 [[deviation]]
 id = "bruteforce-recording-off"
