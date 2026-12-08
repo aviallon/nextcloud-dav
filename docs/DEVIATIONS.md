@@ -97,7 +97,17 @@ which `PluginManager::populate()`
 `checkAppForUser()`. A group-restricted value (a JSON group list) therefore
 lists the recent book for every user in both implementations; the former
 `contactsinteraction-group-enablement` deviation is retired because the two
-agree in every case. The three
+agree in every case. The two remaining config-derived values are pinned to
+their PHP sources (read at v34.0.6, not guessed): the recent book's
+`getctag` is `http://sabre.io/ns/sync/<max(last_contact)>` with a `0`
+fallback — `AddressBook.php:129-136` over
+`RecentContactMapper.php:86-104` (`ORDER BY last_contact DESC LIMIT 1` on a
+`notnull` column, which IS `max()`), and pruning moves it identically in
+both implementations; the system book's exposure gate reproduces
+`AppConfig::getValueBool()` (`AppConfig.php:456-467`: ASCII-lowercase,
+**no trim**, exactly `1|true|yes|on`; an absent or NULL value falls back to
+the lexicon's `defaultRaw: true`, i.e. exposed, and anything else hides the
+book — fail-closed). The three
 shared-book limitations (tombstone semantics, group backends, write actor) are
 listed above.
 

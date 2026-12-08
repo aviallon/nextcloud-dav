@@ -511,6 +511,65 @@ async fn system_book_is_gated_on_exposed_config_and_row() {
 }
 
 #[tokio::test]
+async fn recent_book_getctag_is_the_max_last_contact() {
+    // PHP's formula, verified at v34.0.6 (AddressBook.php:129-136 over
+    // RecentContactMapper.php:86-104 on a notnull column): the ctag is
+    // `http://sabre.io/ns/sync/<max(last_contact)>`, and `0` when the table
+    // is empty. The sidecar's max() must pick the NEWEST of several contacts;
+    // an empty table falls back to `.../sync/0` with no getlastmodified
+    // (Sabre's CorePlugin.php:748-753 emits nothing for a null
+    // getLastModified()).
+    let env = env_or_skip!();
+    env.seed_user(ALICE, Some("Alice A")).await;
+    env.seed_addressbook("principals/users/alice", "contacts", Some("C"), None, 1)
+        .await;
+    env.seed_appconfig("contactsinteraction", "enabled", "yes").await;
+    env.seed_recent_contact(ALICE, SYSTEM_TS - 1000).await; // older
+    env.seed_recent_contact(ALICE, SYSTEM_TS).await; // newer — the max
+    env.seed_token(ALICE, ALICE, PASSWORD, 1, 2).await;
+    let app = env.app_shared();
+
+    let resp = propfind(&app, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(resp.status, 207);
+    let doc_max = doc(&resp.body);
+    let rec = response(
+        &doc_max,
+        &format!("{HOME}z-app-generated--contactsinteraction--recent/"),
+    );
+    assert_eq!(
+        text_200(rec, "http://calendarserver.org/ns/", "getctag"),
+        format!("http://sabre.io/ns/sync/{SYSTEM_TS}")
+    );
+    assert!(has_200(rec, NS_DAV, "getlastmodified"));
+
+    // Empty table: the ctag falls back to `.../sync/0` and there is no
+    // getlastmodified.
+    let env2 = env_or_skip!();
+    env2.seed_user(ALICE, Some("Alice A")).await;
+    env2.seed_addressbook("principals/users/alice", "contacts", Some("C"), None, 1)
+        .await;
+    env2.seed_appconfig("contactsinteraction", "enabled", "yes").await;
+    // No recent contact seeded.
+    env2.seed_token(ALICE, ALICE, PASSWORD, 1, 2).await;
+    let app2 = env2.app_shared();
+    let resp2 = propfind(&app2, HOME, ALICE, PASSWORD, "1", PROPS).await;
+    assert_eq!(resp2.status, 207);
+    let doc_empty = doc(&resp2.body);
+    let rec2 = response(
+        &doc_empty,
+        &format!("{HOME}z-app-generated--contactsinteraction--recent/"),
+    );
+    assert_eq!(
+        text_200(rec2, "http://calendarserver.org/ns/", "getctag"),
+        "http://sabre.io/ns/sync/0"
+    );
+    assert!(
+        !has_200(rec2, NS_DAV, "getlastmodified"),
+        "an empty recent table must not advertise getlastmodified"
+    );
+}
+
+#[tokio::test]
 async fn home_delegates_when_a_dependency_table_is_broken() {
     // A broken or missing `oc_recent_contact` table must not 500 the whole
     // home listing, and must not produce a silently short listing that

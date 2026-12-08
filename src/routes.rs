@@ -1713,22 +1713,17 @@ fn href_value(href: &str) -> PropValue {
 }
 
 /// The system address book's synctoken when the home listing must advertise it:
-/// gated on the `dav` app's `system_addressbook_exposed` config (an absent key
-/// means exposed — the config lexicon's `defaultRaw: true`) **and** on the
-/// existence of the `principals/system/system` / `system` row
-/// (`UserAddressBooks::getChildren()`).
+/// gated on the `dav` app's `system_addressbook_exposed` config (see
+/// [`system_book_exposed`]) **and** on the existence of the
+/// `principals/system/system` / `system` row (`UserAddressBooks::getChildren()`).
 async fn system_book_synctoken(state: &AppState) -> Result<Option<i64>> {
-    let exposed = match state
-        .db
-        .appconfig_value("dav", "system_addressbook_exposed")
-        .await?
-    {
-        None => true,
-        Some(value) => matches!(
-            value.trim().to_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-    };
+    let exposed = system_book_exposed(
+        state
+            .db
+            .appconfig_value("dav", "system_addressbook_exposed")
+            .await?
+            .as_deref(),
+    );
     if !exposed {
         return Ok(None);
     }
@@ -1737,6 +1732,35 @@ async fn system_book_synctoken(state: &AppState) -> Result<Option<i64>> {
         .address_book_by_uri("principals/system/system", "system")
         .await?
         .map(|book| book.synctoken))
+}
+
+/// Whether `system_addressbook_exposed` exposes the system address book,
+/// reproducing `AppConfig::getValueBool()` faithfully
+/// (`lib/private/AppConfig.php:456-467`): the stored value, ASCII-lowercased
+/// (PHP's `strtolower` is ASCII-only) and compared WITHOUT trimming against
+/// exactly `1`, `true`, `yes`, `on`.
+///
+/// An absent key — or a SQL NULL, which the db layer reports as `None` — falls
+/// back to the config-lexicon default: `Entry::getDefault()`
+/// (`lib/public/Config/Lexicon/Entry.php:132-147`) with `defaultRaw: true`
+/// (`apps/dav/lib/ConfigLexicon.php:69-75`) converts the boolean to `'1'`
+/// (`Entry.php:113-115`), which is in the truthy set — so absent means
+/// exposed, and everything else hides the book (fail-closed).
+///
+/// Residual, documented divergence: PHP's `in_array` is loose (`==`), so a
+/// value numerically equal to 1 under PHP's numeric-string rules (`01`, `1e0`,
+/// and possibly whitespace-padded variants) would also expose in PHP; the
+/// sidecar matches exactly and hides the book on those — the fail-closed
+/// direction, unreachable by any realistic admin-set value (Nextcloud itself
+/// writes `'1'`/`'0'`, `Entry::convertFromBool`).
+fn system_book_exposed(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(value) => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+    }
 }
 
 /// True when the contactsinteraction app is enabled, matching PHP's
@@ -1904,7 +1928,13 @@ fn recent_book_synthetic(
             PropValue::Text("1".to_string()),
         ),
     ];
-    if let Some(ts) = last_contact {
+    // Sabre's `{DAV:}getlastmodified` handler (`CorePlugin.php:748-753`) is
+    // `if ($lm)` — falsy for BOTH null and 0 — so a zero timestamp (the
+    // column default; the listener always writes the current time, so this
+    // is reachable only via hand-written rows) advertises no
+    // getlastmodified. The sidecar omits the property on the same condition;
+    // `getctag` still falls back to `.../sync/0` either way.
+    if let Some(ts) = last_contact.filter(|ts| *ts != 0) {
         props.push((
             PropQName::dav("getlastmodified"),
             PropValue::Text(http_date(ts)),
@@ -3007,6 +3037,33 @@ mod tests {
         );
         headers.remove("x-real-ip");
         assert_eq!(client_ip(&headers), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn system_book_exposed_matches_appconfig_get_value_bool() {
+        // Absent (or a SQL NULL, which the db layer reports as None) falls
+        // back to the config-lexicon default defaultRaw: true.
+        assert!(system_book_exposed(None));
+        // PHP's getValueBool: strtolower((string)$value) in ['1','true','yes','on'].
+        for value in ["1", "true", "TRUE", "Yes", "ON", "tRuE", "oN"] {
+            assert!(system_book_exposed(Some(value)), "{value:?} must expose");
+        }
+        for value in [
+            "0",
+            "false",
+            "no",
+            "off",
+            "",
+            "garbage",
+            // PHP does not trim, so the sidecar must not be more permissive:
+            // a padded truthy spelling hides here (fail-closed).
+            " true",
+            "true ",
+            " 1",
+            "1 ",
+        ] {
+            assert!(!system_book_exposed(Some(value)), "{value:?} must hide");
+        }
     }
 
     #[test]

@@ -1224,9 +1224,29 @@ impl Db {
     /// The most recent `last_contact` for `uid` in the contactsinteraction
     /// app's `recent_contact` table, or `None` when the user has no recent
     /// contacts. Backs the app-generated `recent` address book's
-    /// `{calendarserver}getctag` / `{DAV:}getlastmodified`
-    /// (`RecentContactMapper::findLastUpdatedForUserId()`: `ORDER BY
-    /// last_contact DESC LIMIT 1`, i.e. the max).
+    /// `{calendarserver}getctag` / `{DAV:}getlastmodified`, and IS PHP's
+    /// formula exactly (verified at v34.0.6):
+    ///
+    /// - `AddressBook::getProperties()`
+    ///   (`apps/contactsinteraction/lib/AddressBook.php:129-136`) builds the
+    ///   ctag as `'http://sabre.io/ns/sync/' . ($this->getLastModified() ?? 0)`;
+    /// - `getLastModified()` is
+    ///   `RecentContactMapper::findLastUpdatedForUserId()`
+    ///   (`Db/RecentContactMapper.php:86-104`): `ORDER BY last_contact DESC
+    ///   LIMIT 1`. The column is `notnull` (migration
+    ///   `Version010000Date20200304152605.php:56-59`), so that query IS
+    ///   `max(last_contact)`, and an empty table yields null — the `?? 0`
+    ///   fallback the sidecar reproduces with `unwrap_or(0)`.
+    /// - Pruning (`CleanupJob`) deletes rows older than a cutoff under both
+    ///   implementations, and the max over the remaining rows is computed
+    ///   identically: a ctag that moves after pruning moves the same way in
+    ///   PHP, so there is no sidecar-specific stall to align away.
+    /// - `{DAV:}getlastmodified`: Sabre's handler (`CorePlugin.php:748-753`)
+    ///   is `if ($lm)` — falsy for BOTH null and 0 — so it emits nothing (a
+    ///   404 propstat) in either case; the sidecar omits the property on
+    ///   `None` and on `Some(0)` alike, while `getctag` still falls back to
+    ///   `.../sync/0` (PHP's `?? 0` does not fire for a stored 0, which
+    ///   formats as `0` anyway).
     pub async fn recent_contact_last_modified(&self, uid: &str) -> Result<Option<i64>> {
         let sql = self.render(&format!(
             "SELECT max(last_contact) AS ts FROM {}recent_contact WHERE actor_uid = ?",
