@@ -12,7 +12,8 @@
 //! ```text
 //! dav-request method=PROPFIND route=carddav-book outcome=served status=207 latency_ms=0.4 uri=/remote.php/dav/addressbooks/users/alice/contacts/
 //! dav-request method=MKCOL route=carddav-book outcome=delegated(method) status=501 latency_ms=0.1 uri=/remote.php/dav/addressbooks/users/alice/contacts
-//! dav-request method=GET route=files-listing outcome=refused(404) status=404 latency_ms=0.2 uri=/remote.php/dav/files/alice/nope query_keys=photo
+//! dav-request method=GET route=carddav-card outcome=delegated(photo) status=501 latency_ms=0.1 uri=/remote.php/dav/addressbooks/users/alice/contacts/avatar.vcf query_keys=photo
+//! dav-request method=GET route=files-listing outcome=refused(404) status=404 latency_ms=0.2 uri=/remote.php/dav/files/alice/nope
 //! ```
 //!
 //! # Redaction (hard constraint)
@@ -216,7 +217,8 @@ fn query_key_names(query: Option<&str>) -> Vec<String> {
 /// The request fields the logger needs, captured before the request body is
 /// consumed by the inner service. Capturing them up front (rather than reading
 /// the request after `next.run`) is what keeps the middleware redaction-safe:
-/// only the method, the URI and the fixed probe marker are read.
+/// only the method, the path, the query parameter names and the fixed probe
+/// marker are read — never a query value.
 #[derive(Debug, Clone)]
 pub struct RequestMeta {
     method: String,
