@@ -577,8 +577,16 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
             let target_user = target_user.clone();
             match method.as_str() {
                 "PROPFIND" => {
+                    // Depth parity with Sabre (see `HomeDepth`): 0 and 1 are
+                    // served natively, a missing or garbage header is the
+                    // Sabre default (1), and anything deeper is delegated
+                    // instead of answered with a silently short 207.
+                    let depth = match parse_home_depth(&headers) {
+                        HomeDepth::Delegate => return Ok(not_implemented_with("depth")),
+                        HomeDepth::Zero => 0,
+                        HomeDepth::One => 1,
+                    };
                     let body = read_body(request).await?;
-                    let depth = parse_depth(&headers);
                     handle_propfind(
                         &state,
                         &parsed,
@@ -746,6 +754,58 @@ fn parse_depth(headers: &HeaderMap) -> i64 {
         Some("0") | None => 0,
         Some("1") | Some("infinity") => 1,
         Some(_) => 0,
+    }
+}
+
+/// How the address-book HOME handler interprets the `Depth` header, following
+/// Sabre's `Server::getHTTPDepth()` (`3rdparty/sabre/dav/lib/DAV/Server.php:590-609`)
+/// as `CorePlugin::httpPropFind` calls it with a default of 1
+/// (`CorePlugin.php:321`): a missing or non-numeric header is the default;
+/// `infinity` is full recursion; any digit string is that integer.
+///
+/// Nextcloud enables depth-infinity (`apps/dav/lib/Connector/Sabre/Server.php:54`),
+/// so PHP answers `infinity` (and any depth ≥ 2) with the full tree. The
+/// sidecar models levels 0 and 1 only: asking for more is delegated (501)
+/// rather than answered with a silently short 207 — a truncated listing is
+/// indistinguishable from a complete one, and for a syncing client
+/// `infinity` is a data-loss risk (it can prune local cards it believes the
+/// server no longer has).
+#[
+    derive(Debug, Clone, Copy, PartialEq, Eq)
+]
+enum HomeDepth {
+    /// `Depth: 0` — serve the home node only.
+    Zero,
+    /// `Depth: 1` — serve the home node plus one level of children. Also the
+    /// interpretation of a missing or unparseable header (Sabre's default).
+    One,
+    /// `Depth: infinity` or any digit ≥ 2 — deeper than the sidecar models;
+    /// delegate so nginx replays the request to PHP.
+    Delegate,
+}
+
+fn parse_home_depth(headers: &HeaderMap) -> HomeDepth {
+    match headers
+        .get("depth")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        // Sabre's `getHTTPDepth(1)`: a missing header is the default, 1.
+        None => HomeDepth::One,
+        Some("infinity") => HomeDepth::Delegate,
+        Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+            // `ctype_digit` semantics: any digit string is that integer.
+            // A string too large to parse is certainly ≥ 2, i.e. deeper than
+            // anything the sidecar models.
+            match value.parse::<u64>() {
+                Ok(0) => HomeDepth::Zero,
+                Ok(1) => HomeDepth::One,
+                Ok(_) | Err(_) => HomeDepth::Delegate,
+            }
+        }
+        // Unparseable garbage: Sabre's `ctype_digit` guard falls back to the
+        // default, 1.
+        Some(_) => HomeDepth::One,
     }
 }
 
@@ -2831,6 +2891,30 @@ mod tests {
         assert_eq!(parse_depth(&headers), 1);
         headers.insert("depth", HeaderValue::from_static("bogus"));
         assert_eq!(parse_depth(&headers), 0);
+    }
+
+    #[test]
+    fn home_depth_follows_sabre_get_http_depth() {
+        use super::HomeDepth::*;
+        let mut headers = HeaderMap::new();
+        // Absent: Sabre's `getHTTPDepth(1)` default is 1, not 0.
+        assert_eq!(parse_home_depth(&headers), One);
+        for (value, expected) in [
+            ("0", Zero),
+            ("1", One),
+            ("2", Delegate),
+            ("07", Delegate),
+            ("infinity", Delegate),
+            // Unparseable garbage: the `ctype_digit` guard falls back to 1.
+            ("bogus", One),
+            ("", One),
+            (" 1 ", One),
+            // A digit string too large for u64 is certainly ≥ 2.
+            ("99999999999999999999999", Delegate),
+        ] {
+            headers.insert("depth", HeaderValue::from_static(value));
+            assert_eq!(parse_home_depth(&headers), expected, "depth {value:?}");
+        }
     }
 
     #[test]

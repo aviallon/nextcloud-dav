@@ -459,6 +459,41 @@ async fn system_book_is_gated_on_exposed_config_and_row() {
 }
 
 #[tokio::test]
+async fn depth_header_parity_with_sabre() {
+    // Sabre's `Server::getHTTPDepth(1)` (CorePlugin.php:321, Server.php:590-609)
+    // with Nextcloud's depth-infinity enabled (Connector/Sabre/Server.php:54):
+    // absent or garbage is the default 1; 0 and 1 are served natively; any
+    // digit ≥ 2 or `infinity` is delegated (501) rather than answered with a
+    // silently short 207.
+    let f = match fixture().await {
+        Some(f) => f,
+        None => {
+            eprintln!("SKIP: PostgreSQL not available");
+            return;
+        }
+    };
+    let body = r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
+
+    // The six adjudicated input classes, each with its expected answer.
+    let cases: [(&str, u16, Option<usize>); 6] = [
+        ("", 207, Some(5)),          // absent → Sabre default 1 → full listing
+        ("0", 207, Some(1)),         // home node only
+        ("1", 207, Some(5)),         // home + children
+        ("2", 501, None),            // deeper than modelled → delegate
+        ("infinity", 501, None),     // full recursion → delegate
+        ("bogus", 207, Some(5)),     // garbage → Sabre default 1
+    ];
+    for (depth, status, href_count) in cases {
+        let resp = propfind(&f.app, HOME, ALICE, PASSWORD, depth, body).await;
+        assert_eq!(resp.status, status, "Depth: {depth:?}");
+        if let Some(count) = href_count {
+            let doc = doc(&resp.body);
+            assert_eq!(hrefs(&doc).len(), count, "Depth: {depth:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn home_listing_works_without_trailing_slash() {
     let f = match fixture().await {
         Some(f) => f,
