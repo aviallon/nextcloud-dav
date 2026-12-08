@@ -263,7 +263,9 @@ async fn propfind_book_depth0_has_all_expected_properties() {
             .count(),
         3
     );
-    // supported-report-set advertises the three reports.
+    // supported-report-set advertises PHP's full nine-report set for a book,
+    // in PHP's order (live captures 2026-12-08: Sync, DAVACL, CardDAV,
+    // Comments, Files — CorePlugin merges every plugin's report set).
     let reports: Vec<String> = prop_of(r, NS_DAV, "supported-report-set")
         .unwrap()
         .children
@@ -271,9 +273,20 @@ async fn propfind_book_depth0_has_all_expected_properties() {
         .filter_map(|sr| sr.child(NS_DAV, "report"))
         .filter_map(|r| r.children.first().map(|c| c.local.clone()))
         .collect();
-    assert!(reports.contains(&"addressbook-query".to_string()));
-    assert!(reports.contains(&"addressbook-multiget".to_string()));
-    assert!(reports.contains(&"sync-collection".to_string()));
+    assert_eq!(
+        reports,
+        vec![
+            "sync-collection",
+            "expand-property",
+            "principal-match",
+            "principal-property-search",
+            "principal-search-property-set",
+            "addressbook-multiget",
+            "addressbook-query",
+            "filter-comments",
+            "filter-files",
+        ]
+    );
     // Privileges contain d:read.
     let privs = prop_of(r, NS_DAV, "current-user-privilege-set").unwrap();
     assert!(privs.children.iter().any(|p| p
@@ -334,6 +347,40 @@ async fn propfind_card_depth0_returns_address_data_and_metadata() {
         .unwrap()
         .children
         .is_empty());
+}
+
+#[tokio::test]
+async fn propfind_card_advertises_php_report_set_without_sync_collection() {
+    // The same plugin merge as on a book (DAVACL's four principal reports,
+    // CardDAV's multiget+query for ICard, Comments and Files) — but no
+    // `sync-collection`, because a card is not an ISyncCollection.
+    let (_env, _book, app) = setup!();
+    let path = "/remote.php/dav/addressbooks/users/alice/contacts/jane.vcf";
+    let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:supported-report-set/></d:prop></d:propfind>"#;
+    let resp = propfind(&app, path, USER, PASSWORD, "0", body).await;
+    assert_eq!(resp.status, 207);
+    let doc = doc(&resp.body);
+    let r = response(&doc, path);
+    let reports: Vec<String> = prop_of(r, NS_DAV, "supported-report-set")
+        .unwrap()
+        .children
+        .iter()
+        .filter_map(|sr| sr.child(NS_DAV, "report"))
+        .filter_map(|r| r.children.first().map(|c| c.local.clone()))
+        .collect();
+    assert_eq!(
+        reports,
+        vec![
+            "expand-property",
+            "principal-match",
+            "principal-property-search",
+            "principal-search-property-set",
+            "addressbook-multiget",
+            "addressbook-query",
+            "filter-comments",
+            "filter-files",
+        ]
+    );
 }
 
 #[tokio::test]

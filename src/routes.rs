@@ -1399,14 +1399,43 @@ fn resolve_property(
                     .clone()
                     .unwrap_or_else(|| book.wire_uri.clone()),
             )),
+            // The report set PHP advertises on an address book, exactly and
+            // in PHP's order (live captures 2026-12-08,
+            // tests/captures/ab-home/home-davx5-d1.xml and home-tbird-d1.xml):
+            // CorePlugin merges every plugin's `getSupportedReportSet()` —
+            // Sync (`sync-collection`, the book IS a sync collection), DAVACL
+            // (the four principal reports, unconditional), CardDAV
+            // (`addressbook-multiget` + `addressbook-query` for IAddressBook/
+            // ICard), Comments and Files (unconditional). Reports the sidecar
+            // does not run itself answer 501 and are replayed to PHP, which
+            // serves them — advertising them is honest, and clients negotiate
+            // against this set.
             ("supported-report-set", NodeData::Book(_)) => Some(report_set(&[
-                "card:addressbook-query",
-                "card:addressbook-multiget",
                 "d:sync-collection",
-            ])),
-            ("supported-report-set", NodeData::Card(_)) => Some(report_set(&[
-                "card:addressbook-query",
+                "d:expand-property",
+                "d:principal-match",
+                "d:principal-property-search",
+                "d:principal-search-property-set",
                 "card:addressbook-multiget",
+                "card:addressbook-query",
+                "oc:filter-comments",
+                "oc:filter-files",
+            ])),
+            // The same merge on a card: DAVACL's four (unconditional),
+            // CardDAV's two (the plugin returns them for ICard too),
+            // Comments and Files — but NO `sync-collection`, because a card
+            // is not an `ISyncCollection` (Sync/Plugin.php:83-90). No live
+            // card capture exists; the set follows the same plugin merge the
+            // book captures evidence.
+            ("supported-report-set", NodeData::Card(_)) => Some(report_set(&[
+                "d:expand-property",
+                "d:principal-match",
+                "d:principal-property-search",
+                "d:principal-search-property-set",
+                "card:addressbook-multiget",
+                "card:addressbook-query",
+                "oc:filter-comments",
+                "oc:filter-files",
             ])),
             // The address-book home advertises the DAVACL + oc report set the
             // same way the DAV root does (live capture 2026-12-08).
