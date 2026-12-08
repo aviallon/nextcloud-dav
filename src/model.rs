@@ -36,6 +36,12 @@ pub struct VisibleBook {
     /// `Some(owner principal)` for a shared book; `None` for an owned one.
     /// Also the switch for `{oc}owner-principal` / `{oc}read-only`.
     pub owner_principal: Option<String>,
+    /// The owner's display name for a shared book, resolved in ONE batched
+    /// `oc_users` pass by `visible_books` (the N+1 this replaces looked it
+    /// up once per book) and reused for `{nc}owner-displayname`, so building
+    /// a book's property context never queries `oc_users` per book.
+    /// `None` for an owned book, whose owner is the caller.
+    pub owner_displayname: Option<String>,
     /// `true` for a read-only share (`oc_dav_shares.access == 3`).
     pub read_only: bool,
 }
@@ -47,6 +53,7 @@ impl VisibleBook {
             wire_uri: book.uri.clone(),
             wire_displayname: book.displayname.clone(),
             owner_principal: None,
+            owner_displayname: None,
             read_only: false,
             book,
         }

@@ -219,6 +219,64 @@ async fn contact_groups_come_from_cards_properties_categories() {
 }
 
 #[tokio::test]
+async fn contact_groups_for_books_matches_the_single_book_query_per_book() {
+    // The home listing batches `oc:groups` for every book in ONE query; the
+    // batched result must be identical, per book, to the single-book query
+    // it replaced (sorted, de-duplicated, empties dropped).
+    let env = env_or_skip!();
+    let book_a = env
+        .seed_addressbook(
+            "principals/users/alice",
+            "contacts",
+            Some("Contacts"),
+            None,
+            1,
+        )
+        .await;
+    let book_b = env
+        .seed_addressbook(
+            "principals/users/bob",
+            "other",
+            Some("Other"),
+            None,
+            1,
+        )
+        .await;
+    let card_a = env.seed_card(book_a, "a.vcf", CARD).await;
+    env.seed_property(book_a, card_a, "CATEGORIES", "Work").await;
+    env.seed_property(book_a, card_a, "CATEGORIES", "Friends").await;
+    env.seed_property(book_a, card_a, "CATEGORIES", "Work").await;
+    env.seed_property(book_a, card_a, "CATEGORIES", "").await;
+    let card_b = env.seed_card(book_b, "b.vcf", CARD).await;
+    env.seed_property(book_b, card_b, "CATEGORIES", "Zeta").await;
+
+    let batched = env
+        .db
+        .contact_groups_for_books(&[book_a, book_b, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(
+        batched.get(&book_a),
+        Some(&vec!["Friends".to_string(), "Work".to_string()])
+    );
+    assert_eq!(
+        batched.get(&book_b),
+        Some(&vec!["Zeta".to_string()])
+    );
+    // A book with no CATEGORIES rows is absent (the caller defaults to empty),
+    // and the single-book query agrees for both books.
+    assert!(!batched.contains_key(&999_999));
+    assert_eq!(
+        env.db.contact_groups(book_a).await.unwrap(),
+        batched[&book_a]
+    );
+    assert_eq!(
+        env.db.contact_groups(book_b).await.unwrap(),
+        batched[&book_b]
+    );
+}
+
+#[tokio::test]
 async fn sync_initial_cards_respects_after_id_and_limit() {
     let env = env_or_skip!();
     let book = env

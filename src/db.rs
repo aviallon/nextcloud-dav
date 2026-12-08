@@ -227,6 +227,30 @@ impl Db {
         }
         let rows = query.fetch_all(&self.pool).await?;
 
+        // The owners' display names in ONE batched oc_users query instead of
+        // one per shared row — the N+1 this replaces looked the caller's and
+        // each owner's name up once per book (measured: four identical
+        // displayname queries for a two-book home listing).
+        let mut owner_names: Vec<String> = Vec::new();
+        for row in &rows {
+            let owner_principal = row
+                .try_get::<Option<String>, _>("principaluri")?
+                .unwrap_or_default();
+            // A share of the caller's own book: it is already in the owned list.
+            if owner_principal == principal {
+                continue;
+            }
+            let owner_name = owner_principal
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if !owner_names.contains(&owner_name) {
+                owner_names.push(owner_name);
+            }
+        }
+        let owner_displaynames = self.user_display_names(&owner_names).await?;
+
         for row in &rows {
             let owner_principal = row
                 .try_get::<Option<String>, _>("principaluri")?
@@ -253,9 +277,10 @@ impl Db {
                 .next()
                 .unwrap_or_default()
                 .to_string();
-            let owner_displayname = self
-                .user_display_name(&owner_name)
-                .await?
+            let owner_displayname = owner_displaynames
+                .get(&owner_name)
+                .cloned()
+                .flatten()
                 .unwrap_or_else(|| owner_name.clone());
             let visible = VisibleBook {
                 book: AddressBook {
@@ -272,6 +297,7 @@ impl Db {
                     displayname.clone().unwrap_or_default()
                 )),
                 owner_principal: Some(owner_principal),
+                owner_displayname: Some(owner_displayname.clone()),
                 read_only,
             };
             match index.get(&id) {
@@ -283,6 +309,86 @@ impl Db {
             }
         }
         Ok(books)
+    }
+
+    /// Display names for several uids in ONE `oc_users` query, keyed by uid.
+    /// A uid with no row or an empty display name is `None`, the same rule
+    /// [`Self::user_display_name`] applies for a single name — the home
+    /// listing used to run that query once per book (an N+1).
+    pub async fn user_display_names(
+        &self,
+        uids: &[String],
+    ) -> Result<HashMap<String, Option<String>>> {
+        let mut names = HashMap::new();
+        if uids.is_empty() {
+            return Ok(names);
+        }
+        let mut in_list = String::new();
+        for position in 0..uids.len() {
+            if position > 0 {
+                in_list.push_str(", ");
+            }
+            in_list.push_str(&self.ph(position + 1));
+        }
+        let sql = format!(
+            "SELECT uid, displayname FROM {p}users WHERE uid IN ({in_list})",
+            p = self.prefix
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for uid in uids {
+            query = query.bind(uid.as_str());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            let uid: String = row.try_get("uid")?;
+            let displayname: Option<String> = row.try_get("displayname")?;
+            names.insert(uid, displayname.filter(|name| !name.is_empty()));
+        }
+        Ok(names)
+    }
+
+    /// `{oc}groups` (CATEGORIES values) for several books in ONE query, keyed
+    /// by addressbook id. Per book the values are sorted and de-duplicated
+    /// exactly as [`Self::contact_groups`] returns them for a single book —
+    /// the home listing used to run that query once per listed book.
+    pub async fn contact_groups_for_books(
+        &self,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<String>>> {
+        let mut groups: HashMap<i64, Vec<String>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(groups);
+        }
+        let mut in_list = String::new();
+        for position in 0..ids.len() {
+            if position > 0 {
+                in_list.push_str(", ");
+            }
+            in_list.push_str(&self.ph(position + 1));
+        }
+        let sql = format!(
+            "SELECT DISTINCT addressbookid, value FROM {p}cards_properties \
+             WHERE name = 'CATEGORIES' AND addressbookid IN ({in_list}) \
+             ORDER BY addressbookid, value",
+            p = self.prefix
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for id in ids {
+            query = query.bind(*id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            let id: i64 = row.try_get("addressbookid")?;
+            if let Some(value) = row.try_get::<Option<String>, _>("value")? {
+                if !value.is_empty() {
+                    let entry = groups.entry(id).or_default();
+                    if !entry.contains(&value) {
+                        entry.push(value);
+                    }
+                }
+            }
+        }
+        Ok(groups)
     }
 
     /// The visible book served under `wire_uri`, or `None` (the 404 case).

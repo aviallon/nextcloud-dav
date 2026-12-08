@@ -1001,7 +1001,7 @@ async fn handle_propfind(
             let Some(book) = resolve_book(state, user, book_uri).await? else {
                 return Ok(Error::NotFound.into_response());
             };
-            let mut ctx = book_context(state, parsed, user, &book).await?;
+            let mut ctx = book_context_for(state, parsed, user, &book).await?;
             ctx.groups = requested_groups(&request.props, &book.book, &state.db).await?;
             responses.push(build_response(
                 &collection_href(href),
@@ -1034,7 +1034,7 @@ async fn handle_propfind(
             let Some(card) = state.db.card(book.book.id, card_uri).await? else {
                 return Ok(Error::NotFound.into_response());
             };
-            let ctx = book_context(state, parsed, user, &book).await?;
+            let ctx = book_context_for(state, parsed, user, &book).await?;
             responses.push(build_response(
                 href,
                 NodeData::Card(&card),
@@ -1057,6 +1057,16 @@ async fn handle_propfind(
 /// app-generated collections. Every database read inside is a dependency of
 /// the listing — the caller turns any error into a 501 delegation (see the
 /// `DavTarget::Home` arm), never a 500 and never a partial listing.
+///
+/// Query budget for one Depth-1 listing, CONSTANT in the number of books:
+/// caller displayname 1, group principals 1, owned books 1, shared join 1,
+/// owner displaynames 1 (batched over the shared rows), `oc:groups` 1
+/// (batched, only when the request asks), system-book appconfig + row 2,
+/// contactsinteraction appconfig 1, recent contact 1 — plus authentication
+/// and the l10n preference reads. No per-book or per-user repetition: the
+/// N+1 this replaced looked `oc_users.displayname` up once per book and
+/// `oc_cards_properties` once per book (measured: four identical
+/// displayname queries and seventeen statements for a two-book home).
 async fn home_listing(
     state: &AppState,
     parsed: &ParsedPath,
@@ -1081,10 +1091,21 @@ async fn home_listing(
         let caller = principal(user);
         let groups = state.db.group_principals(user).await?;
         let books = state.db.visible_books(&caller, &groups).await?;
+        // `oc:groups` for every listed book in ONE batched query when the
+        // request asks for them (was: one `oc_cards_properties` query per
+        // book — the N+1 this replaces).
+        let groups_by_book = if groups_wanted(props) {
+            let ids: Vec<i64> = books.iter().map(|book| book.book.id).collect();
+            state.db.contact_groups_for_books(&ids).await?
+        } else {
+            std::collections::HashMap::new()
+        };
         for book in &books {
             let book_href = format!("{href}/{}", encode_path_segment(&book.wire_uri));
-            let mut bctx = book_context(state, parsed, user, book).await?;
-            bctx.groups = requested_groups(props, &book.book, &state.db).await?;
+            // The caller's displayname was resolved once by `caller_context`
+            // above; a shared book's owner displayname rides on the row.
+            let mut bctx = book_context(parsed, user, book, &ctx.owner_displayname);
+            bctx.groups = groups_by_book.get(&book.book.id).cloned().unwrap_or_default();
             responses.push(build_response(
                 &collection_href(&book_href),
                 NodeData::Book(book),
@@ -1130,15 +1151,19 @@ async fn home_listing(
     Ok(responses)
 }
 
-async fn requested_groups(props: &PropList, book: &AddressBook, db: &Db) -> Result<Vec<String>> {
-    let wants_groups = match props {
-        PropList::AllProp => true,
-        PropList::PropName => true,
+/// True when the PROPFIND body asks for `{oc}groups` (allprop, propname or
+/// an explicit request).
+fn groups_wanted(props: &PropList) -> bool {
+    match props {
+        PropList::AllProp | PropList::PropName => true,
         PropList::Props(props) => props
             .iter()
             .any(|p| p.ns == NS_OWNCLOUD && p.local == "groups"),
-    };
-    if wants_groups {
+    }
+}
+
+async fn requested_groups(props: &PropList, book: &AddressBook, db: &Db) -> Result<Vec<String>> {
+    if groups_wanted(props) {
         db.contact_groups(book.id).await
     } else {
         Ok(Vec::new())
@@ -1318,14 +1343,16 @@ async fn caller_context(state: &AppState, parsed: &ParsedPath, user: &str) -> Re
     })
 }
 
-/// The property context for a book: the **owner's** principal and display name
-/// for a shared book, the caller's otherwise.
-async fn book_context(
-    state: &AppState,
+/// The property context for a book, with NO `oc_users` query of its own:
+/// a shared book's owner display name rides on the [`VisibleBook`] row
+/// (batch-resolved by `visible_books`), and an owned book's owner is the
+/// caller, whose display name is passed in — resolved once per request.
+fn book_context(
     parsed: &ParsedPath,
     user: &str,
     book: &VisibleBook,
-) -> Result<PropContext> {
+    caller_displayname: &str,
+) -> PropContext {
     let base = context_of(parsed);
     let (principal_href, owner_displayname) = match &book.owner_principal {
         Some(owner) => {
@@ -1334,30 +1361,46 @@ async fn book_context(
                 "{base}principals/users/{}/",
                 encode_path_segment(owner_name)
             );
-            let displayname = state
-                .db
-                .user_display_name(owner_name)
-                .await?
+            let displayname = book
+                .owner_displayname
+                .clone()
                 .unwrap_or_else(|| owner_name.to_string());
             (href, displayname)
         }
         None => {
             let href = format!("{base}principals/users/{}/", encode_path_segment(user));
-            let displayname = state
-                .db
-                .user_display_name(user)
-                .await?
-                .unwrap_or_else(|| user.to_string());
-            (href, displayname)
+            (href, caller_displayname.to_string())
         }
     };
-    Ok(PropContext {
+    PropContext {
         principal_href,
         owner_displayname,
         owner_principal: book.owner_principal.clone(),
         read_only: book.read_only,
         groups: Vec::new(),
-    })
+    }
+}
+
+/// [`book_context`] for a single-book request (PROPFIND on a book or a
+/// card, REPORT on either): the caller's display name is resolved once
+/// here — and only when the book is owned, since a shared book's context
+/// takes the owner's name from the row without a query.
+async fn book_context_for(
+    state: &AppState,
+    parsed: &ParsedPath,
+    user: &str,
+    book: &VisibleBook,
+) -> Result<PropContext> {
+    let caller_displayname = match &book.owner_principal {
+        None => state
+            .db
+            .user_display_name(user)
+            .await?
+            .unwrap_or_else(|| user.to_string()),
+        // Unused for a shared book: its context takes the owner's name.
+        Some(_) => String::new(),
+    };
+    Ok(book_context(parsed, user, book, &caller_displayname))
 }
 
 fn default_props(node: &NodeData<'_>) -> Vec<PropQName> {
@@ -2356,7 +2399,7 @@ async fn handle_report_book(
     let Some(book) = resolve_book(state, user, book_uri).await? else {
         return Ok(Error::NotFound.into_response());
     };
-    let ctx = book_context(state, parsed, user, &book).await?;
+    let ctx = book_context_for(state, parsed, user, &book).await?;
 
     if body.is_empty() {
         return Ok(Error::bad_request("empty REPORT body").into_response());
@@ -2517,7 +2560,7 @@ async fn handle_report_card(
     let document = parse::parse_document(body)?;
     if document.ns == NS_CARDDAV && document.local == "addressbook-query" {
         let request = parse::parse_query(body)?;
-        let ctx = book_context(state, parsed, user, &book).await?;
+        let ctx = book_context_for(state, parsed, user, &book).await?;
         let matches = request
             .filter
             .as_ref()
@@ -2756,6 +2799,7 @@ mod tests {
             wire_uri: "bobcontacts_shared_by_bob".into(),
             wire_displayname: Some("Bob Contacts (Bob Builder)".into()),
             owner_principal: Some("principals/users/bob".into()),
+            owner_displayname: Some("Bob Builder".into()),
             read_only,
         }
     }
