@@ -6,12 +6,33 @@
 # PHP's, on the disposable Nextcloud harness.
 #
 # PROPFIND on /remote.php/dav/addressbooks/users/alice/ (with and without a
-# trailing slash), Depth 0 and Depth 1, allprop. Depth 1 is the interesting
-# one: the home node, alice's owned book, the book shared from bob, and the
-# two app-generated collections that PHP serves from plugins and the sidecar
+# trailing slash), Depth 0 and Depth 1. Depth 1 is the interesting one: the
+# home node, alice's owned book, the book shared from bob, and the two
+# app-generated collections that PHP serves from plugins and the sidecar
 # now synthesises natively:
 #   z-server-generated--system
 #   z-app-generated--contactsinteraction--recent
+#
+# THE COMPARISON IS BY DECLARED PROPERTY SET, NOT RAW ALLPROP.
+# The `allprop-curated` deviation declares that allprop/propname bodies
+# differ by design (the sidecar answers them from a curated per-node table),
+# so a raw allprop diff can never pass and allprop is kept out of the gate
+# entirely. Instead each case requests the property set the clients really
+# send — the union of the requests captured in
+# tests/captures/ab-home/home-davx5-d1.xml and home-tbird-d1.xml — and
+# compare_home_listing.py checks, per href:
+#   * the same set of properties answered 200 and the same set answered 404
+#     (the declared property sets clients negotiate against), and
+#   * the property values, with two declared tolerances:
+#       - ordering of multi-valued properties is normalised away (covers
+#         `groups-sorted`);
+#       - {DAV:}displayname and {carddav}addressbook-description on the two
+#         app-generated books are not compared: the sidecar falls back to
+#         the English source string when it cannot read the app's l10n tree
+#         while PHP localises it (`contactsinteraction-php`).
+# The synthetic nodes' own properties (getctag, read-only, report set,
+# privileges, sync properties) ARE compared — they come from the same
+# database rows on both sides.
 #
 # setup.sh already creates alice, her owned book and the bob->alice share, so
 # this script only seeds the app-generated data (the system row, the
@@ -21,13 +42,6 @@
 # Run ./setup.sh first. It mutates only the throwaway harness database.
 #
 #   ./home_parity.sh
-#
-# A diff confined to an app-generated book's displayname is EXPECTED, not a
-# regression: the contactsinteraction "Recently contacted" string lives in the
-# contactsinteraction l10n tree, which the sidecar does not ship, so it falls
-# back to the English source while PHP localises it (declared deviation
-# contactsinteraction-php). Group-restricted enabling is likewise declared
-# (contactsinteraction-group-enablement). See tests/deviations.toml.
 #
 # Evidence is written to state/evidence/home-parity.txt.
 set -uo pipefail
@@ -45,8 +59,25 @@ exec > >(tee -a "$EVIDENCE_FILE") 2>&1
 CURLRC="$STATE_DIR/curlrc"
 HOME_PATH="/remote.php/dav/addressbooks/users/alice/"
 
-ALLPROP='<?xml version="1.0"?>
-<d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>'
+# The declared property set: the union of the properties the two captured
+# clients (DAVx5, Thunderbird) actually requested — every property that
+# appears in a 200 or 404 propstat of home-davx5-d1.xml / home-tbird-d1.xml.
+DECLARED_PROPS='<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"
+            xmlns:card="urn:ietf:params:xml:ns:carddav"
+            xmlns:cs="http://calendarserver.org/ns/"
+            xmlns:s="http://sabredav.org/ns">
+  <d:prop>
+    <d:resourcetype/><d:displayname/><d:owner/>
+    <d:supported-report-set/><d:current-user-privilege-set/>
+    <d:sync-token/><d:getlastmodified/><d:getetag/>
+    <d:getcontenttype/><d:getcontentlength/>
+    <cs:getctag/><s:sync-token/>
+    <oc:groups/><oc:owner-id/><oc:resource-type/><oc:sharee/>
+    <card:addressbook-description/><card:max-resource-size/>
+    <card:supported-address-data/><card:supported-collation-set/>
+  </d:prop>
+</d:propfind>'
 
 sec() { printf '\n===== %s =====\n' "$*"; }
 
@@ -61,9 +92,11 @@ q "INSERT INTO oc_addressbooks (principaluri, uri, displayname, synctoken)
    SELECT 'principals/system/system', 'system', 'System Book', 304
    WHERE NOT EXISTS (SELECT 1 FROM oc_addressbooks
                      WHERE principaluri='principals/system/system' AND uri='system')" >/dev/null
-# contactsinteraction enabled instance-wide (the recent book's gate) and a
-# recent contact for alice so getctag/getlastmodified have a source value. The
-# app may be absent on a minimal harness; the guarded inserts degrade cleanly.
+# contactsinteraction enabled instance-wide (the recent book's gate: any
+# `enabled` value that is not 'no', matching AppManager::getEnabledAppsValues)
+# and a recent contact for alice so getctag/getlastmodified have a source
+# value. The app may be absent on a minimal harness; the guarded inserts
+# degrade cleanly.
 occ app:enable contactsinteraction >/dev/null 2>&1 || true
 q "INSERT INTO oc_appconfig (appid, configkey, configvalue)
    SELECT 'contactsinteraction', 'enabled', 'yes'
@@ -112,29 +145,23 @@ run_case() {
 		return
 	fi
 
-	python3 "$LOCAL_DIR/canonicalize_propfind.py" "$php_xml" \
-		2>"$STATE_DIR/php-home-$name.count" >"$STATE_DIR/php-home-$name.canon"
-	python3 "$LOCAL_DIR/canonicalize_propfind.py" "$side_xml" \
-		2>"$STATE_DIR/sidecar-home-$name.count" >"$STATE_DIR/sidecar-home-$name.canon"
-	echo "PHP     $(cat "$STATE_DIR/php-home-$name.count")"
-	echo "sidecar $(cat "$STATE_DIR/sidecar-home-$name.count")"
-
-	sec "$name: diff"
-	if diff -u "$STATE_DIR/php-home-$name.canon" "$STATE_DIR/sidecar-home-$name.canon" \
-		>"$STATE_DIR/home-$name.diff"; then
-		echo "RESULT|HOME-PARITY-$name|PASS|canonical responses are identical"
-		echo "PARITY($name): identical canonical responses"
+	python3 "$LOCAL_DIR/compare_home_listing.py" "$php_xml" "$side_xml" \
+		>"$STATE_DIR/home-$name.compare" 2>&1
+	local compare_rc=$?
+	cat "$STATE_DIR/home-$name.compare"
+	if [ "$compare_rc" -eq 0 ]; then
+		echo "RESULT|HOME-PARITY-$name|PASS|declared property sets and values match"
+		echo "PARITY($name): declared property sets match"
 	else
-		echo "RESULT|HOME-PARITY-$name|FAIL|canonical responses differ"
-		echo "PARITY($name): DIFFERENT ($(wc -l <"$STATE_DIR/home-$name.diff") diff lines)"
-		head -40 "$STATE_DIR/home-$name.diff"
+		echo "RESULT|HOME-PARITY-$name|FAIL|declared property sets differ"
+		echo "PARITY($name): DIFFERENT (see $STATE_DIR/home-$name.compare)"
 		PARITY_OK=0
 	fi
 }
 
-run_case home-d1-allprop "$HOME_PATH" "$ALLPROP" 1
-run_case home-d0-allprop "$HOME_PATH" "$ALLPROP" 0
-run_case home-noslash-d1-allprop "${HOME_PATH%/}" "$ALLPROP" 1
+run_case home-d1 "$HOME_PATH" "$DECLARED_PROPS" 1
+run_case home-d0 "$HOME_PATH" "$DECLARED_PROPS" 0
+run_case home-noslash-d1 "${HOME_PATH%/}" "$DECLARED_PROPS" 1
 
 echo
 echo "evidence: $EVIDENCE_FILE"
