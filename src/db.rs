@@ -1221,6 +1221,27 @@ impl Db {
         }
     }
 
+    /// The most recent `last_contact` for `uid` in the contactsinteraction
+    /// app's `recent_contact` table, or `None` when the user has no recent
+    /// contacts. Backs the app-generated `recent` address book's
+    /// `{calendarserver}getctag` / `{DAV:}getlastmodified`
+    /// (`RecentContactMapper::findLastUpdatedForUserId()`: `ORDER BY
+    /// last_contact DESC LIMIT 1`, i.e. the max).
+    pub async fn recent_contact_last_modified(&self, uid: &str) -> Result<Option<i64>> {
+        let sql = self.render(&format!(
+            "SELECT max(last_contact) AS ts FROM {}recent_contact WHERE actor_uid = ?",
+            self.prefix
+        ));
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(uid)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(row.try_get::<Option<i64>, _>("ts")?),
+            None => Ok(None),
+        }
+    }
+
     /// Id and URI of the card carrying `uid` in an address book, if any.
     /// Mirrors `CardDavBackend::getCardByUid()`.
     pub async fn card_by_uid(

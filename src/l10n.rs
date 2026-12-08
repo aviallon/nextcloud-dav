@@ -137,25 +137,46 @@ impl DavL10n {
         }
     }
 
-    /// Resolves the language and loads the `dav` translations. Never fails: an
-    /// unreadable tree yields the identity.
+    /// Resolves the language and loads the `dav` app's translations. Never
+    /// fails: an unreadable tree yields the identity.
     pub async fn resolve(
         db: &Db,
         config: &Config,
         uid: &str,
         accept_language: Option<&str>,
     ) -> Self {
-        if let Some(dir) = &config.l10n_dir {
-            return Self::from_dir(dir, db, config, uid, accept_language).await;
+        Self::resolve_app(DAV_APP, db, config, uid, accept_language).await
+    }
+
+    /// [`resolve`](Self::resolve) for an arbitrary app's l10n tree
+    /// (`apps/<app>/l10n`), e.g. `contactsinteraction` for the app-generated
+    /// `recent` address book's displayname.
+    ///
+    /// The `nextcloud_dav.l10n_dir` override applies to the `dav` app only;
+    /// another app's tree is located under the server root, then the standard
+    /// `/var/www/html` path. Never fails: an unreadable tree yields the
+    /// identity, and [`translate`](Self::translate) then returns the source
+    /// string (the English key) rather than a wrong translation.
+    pub async fn resolve_app(
+        app: &str,
+        db: &Db,
+        config: &Config,
+        uid: &str,
+        accept_language: Option<&str>,
+    ) -> Self {
+        if app == DAV_APP {
+            if let Some(dir) = &config.l10n_dir {
+                return Self::from_dir(dir, db, config, uid, accept_language).await;
+            }
         }
         // The server root derived from `config_path`, then the standard
         // Nextcloud path as a fallback (the production sidecar runs from the
-        // same PVC, so `/var/www/html/apps/dav/l10n` is always the real tree).
+        // same PVC, so the app's l10n tree is always there).
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(root) = dav_server_root(config) {
-            candidates.push(root.join("apps").join(DAV_APP).join("l10n"));
+            candidates.push(root.join("apps").join(app).join("l10n"));
         }
-        candidates.push(PathBuf::from("/var/www/html/apps/dav/l10n"));
+        candidates.push(PathBuf::from(format!("/var/www/html/apps/{app}/l10n")));
         for dir in &candidates {
             if available_languages(dir).await.is_some() {
                 return Self::from_dir(dir, db, config, uid, accept_language).await;

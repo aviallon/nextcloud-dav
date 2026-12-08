@@ -12,6 +12,7 @@ use crate::config::{Config, DEFAULT_SYNC_LIMIT, MAX_RESOURCE_SIZE};
 use crate::dav_error;
 use crate::db::Db;
 use crate::error::{Error, Result};
+use crate::l10n::DavL10n;
 use crate::model::{AddressBook, Card, VisibleBook};
 use crate::outbox::EffectRegistry;
 use crate::sync::{self, SYNCTOKEN_PREFIX};
@@ -37,6 +38,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 const MAX_BODY: usize = 10 * 1024 * 1024;
+
+/// The wire URI of the system address book's shared alias
+/// (`SystemAddressbook::URI_SHARED`).
+const SYSTEM_BOOK_URI: &str = "z-server-generated--system";
+/// The wire URI of the contactsinteraction app's recent-contacts book
+/// (`ExternalAddressBook` reserved prefix + app id + `recent`).
+const RECENT_BOOK_URI: &str = "z-app-generated--contactsinteraction--recent";
+/// The app whose `recent` address-book provider populates [`RECENT_BOOK_URI`].
+const CONTACTSINTERACTION_APP: &str = "contactsinteraction";
 
 /// Marks a response the sidecar served itself. It is deliberately **not** set
 /// on the `501` responses that delegate to PHP (nginx replays those), so a
@@ -505,6 +515,9 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
     let headers = request.headers().clone();
+    let accept_language = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
     let parsed = parse_path(&path);
 
     // A request with no Basic credentials is NOT refused here, not even for
@@ -566,7 +579,16 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 "PROPFIND" => {
                     let body = read_body(request).await?;
                     let depth = parse_depth(&headers);
-                    handle_propfind(&state, &parsed, &target_user, &href, depth, &body).await
+                    handle_propfind(
+                        &state,
+                        &parsed,
+                        &target_user,
+                        &href,
+                        depth,
+                        accept_language,
+                        &body,
+                    )
+                    .await
                 }
                 _ => Ok(not_implemented_with("method")),
             }
@@ -589,7 +611,16 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 "PROPFIND" => {
                     let body = read_body(request).await?;
                     let depth = parse_depth(&headers);
-                    handle_propfind(&state, &parsed, &target_user, &href, depth, &body).await
+                    handle_propfind(
+                        &state,
+                        &parsed,
+                        &target_user,
+                        &href,
+                        depth,
+                        accept_language,
+                        &body,
+                    )
+                    .await
                 }
                 "REPORT" => {
                     let body = read_body(request).await?;
@@ -651,7 +682,16 @@ async fn handle(state: Arc<AppState>, request: Request) -> Result<Response> {
                 "PROPFIND" => {
                     let body = read_body(request).await?;
                     let depth = parse_depth(&headers);
-                    handle_propfind(&state, &parsed, &target_user, &href, depth, &body).await
+                    handle_propfind(
+                        &state,
+                        &parsed,
+                        &target_user,
+                        &href,
+                        depth,
+                        accept_language,
+                        &body,
+                    )
+                    .await
                 }
                 "REPORT" => {
                     let body = read_body(request).await?;
@@ -859,6 +899,7 @@ async fn handle_propfind(
     user: &str,
     _href: &str,
     depth: i64,
+    accept_language: Option<&str>,
     body: &[u8],
 ) -> Result<Response> {
     let request = parse::parse_propfind(body)?;
@@ -866,9 +907,11 @@ async fn handle_propfind(
     let mut responses = Vec::new();
     match &parsed.target {
         DavTarget::Home { href, .. } => {
-            // The home stays on PHP in production (declared deviation
-            // `home-listing-php`); this handler is only reached on a misroute.
-            // It lists the caller's own books.
+            // The address-book home, served natively: the home node plus, at
+            // Depth 1, the caller's owned and shared books and the two
+            // app-generated collections (`UserAddressBooks::getChildren()`).
+            // Production nginx still replays the home to PHP until the location
+            // flip; this handler is the sidecar's own listing.
             let ctx = caller_context(state, parsed, user).await?;
             responses.push(build_response(
                 &collection_href(href),
@@ -877,14 +920,55 @@ async fn handle_propfind(
                 &request.props,
             ));
             if depth >= 1 {
-                let books = state.db.address_books_for_user(&principal(user)).await?;
-                for book in books.into_iter().map(VisibleBook::owned) {
+                let base = context_of(parsed);
+                // Owned + shared books, in PHP's listing order (owned first,
+                // then shared rows by id) — `CardDavBackend::getAddressBooks
+                // ForUser()` through `visible_books()`.
+                let caller = principal(user);
+                let groups = state.db.group_principals(user).await?;
+                let books = state.db.visible_books(&caller, &groups).await?;
+                for book in &books {
                     let book_href = format!("{href}/{}", encode_path_segment(&book.wire_uri));
-                    let mut ctx = caller_context(state, parsed, user).await?;
-                    ctx.groups = requested_groups(&request.props, &book.book, &state.db).await?;
+                    let mut bctx = book_context(state, parsed, user, book).await?;
+                    bctx.groups = requested_groups(&request.props, &book.book, &state.db).await?;
                     responses.push(build_response(
                         &collection_href(&book_href),
-                        NodeData::Book(&book),
+                        NodeData::Book(book),
+                        &bctx,
+                        &request.props,
+                    ));
+                }
+                // The system address book, when the `dav` app exposes it and
+                // its row exists (gated synthetic node).
+                if let Some(synctoken) = system_book_synctoken(state).await? {
+                    let dav_l10n =
+                        DavL10n::resolve(&state.db, &state.config, user, accept_language).await;
+                    let synth = system_book_synthetic(synctoken, &dav_l10n, &base);
+                    let sys_href = format!("{href}/{}", encode_path_segment(SYSTEM_BOOK_URI));
+                    responses.push(build_response(
+                        &collection_href(&sys_href),
+                        NodeData::Synthetic(&synth),
+                        &ctx,
+                        &request.props,
+                    ));
+                }
+                // The contactsinteraction recent book, when that app is enabled
+                // instance-wide (gated synthetic node).
+                if contactsinteraction_enabled(state).await? {
+                    let ci_l10n = DavL10n::resolve_app(
+                        CONTACTSINTERACTION_APP,
+                        &state.db,
+                        &state.config,
+                        user,
+                        accept_language,
+                    )
+                    .await;
+                    let last_contact = state.db.recent_contact_last_modified(user).await?;
+                    let synth = recent_book_synthetic(&ci_l10n, last_contact, &base, user);
+                    let rec_href = format!("{href}/{}", encode_path_segment(RECENT_BOOK_URI));
+                    responses.push(build_response(
+                        &collection_href(&rec_href),
+                        NodeData::Synthetic(&synth),
                         &ctx,
                         &request.props,
                     ));
@@ -1036,6 +1120,24 @@ enum NodeData<'a> {
     Home,
     Book(&'a VisibleBook),
     Card(&'a Card),
+    /// A plugin-provided address book modelled as a fixed synthetic node
+    /// rather than an `oc_addressbooks` row (see [`SyntheticBook`]).
+    Synthetic(&'a SyntheticBook),
+}
+
+/// One of the two app-generated address-book collections the sidecar cannot
+/// read as an `oc_addressbooks` row: `z-server-generated--system` (the system
+/// address book, shared under a fixed alias) and
+/// `z-app-generated--contactsinteraction--recent` (the contactsinteraction
+/// app's recent-contacts book, backed by `recent_contact`).
+///
+/// `props` holds every `(property, value)` pair PHP answers `200` for, with
+/// the dynamic values (the l10n displayname, the system book's synctoken, the
+/// recent book's `getctag`/`getlastmodified`) already resolved by the caller.
+/// A requested property that is not in the list answers `404`, exactly like
+/// PHP — so the explicit-property parity is a table lookup, not a guess.
+struct SyntheticBook {
+    props: Vec<(PropQName, PropValue)>,
 }
 
 struct PropContext {
@@ -1077,9 +1179,10 @@ fn principal(user: &str) -> String {
 /// `UserAddressBooks::createExtendedCollection()` refuses to let a user create
 /// such a name), and `z-server-generated--system` is the system address book's
 /// shared alias (`apps/dav/lib/CardDAV/SystemAddressbook.php`). Neither has an
-/// `oc_addressbooks` row the sidecar could resolve, so answering 501 lets nginx
-/// replay the request to PHP — which is what the client expects, and what the
-/// home listing (served by PHP) has already advertised.
+/// `oc_addressbooks` row the sidecar could resolve, so direct access answers
+/// 501 and lets nginx replay the request to PHP. The sidecar's own home listing
+/// still advertises both as fixed synthetic nodes ([`SyntheticBook`]), so a
+/// client that was told about them by the listing can still fetch them from PHP.
 fn is_delegated_book_uri(book_uri: &str) -> bool {
     book_uri == "z-server-generated--system" || book_uri.starts_with("z-app-generated")
 }
@@ -1191,6 +1294,10 @@ fn default_props(node: &NodeData<'_>) -> Vec<PropQName> {
             PropQName::dav("getcontenttype"),
             PropQName::nextcloud("has-photo"),
         ],
+        // allprop/propname on a synthetic book returns its pre-resolved
+        // property table (the `allprop-curated` deviation covers the difference
+        // from PHP's own allprop expansion).
+        NodeData::Synthetic(book) => book.props.iter().map(|(q, _)| q.clone()).collect(),
     }
 }
 
@@ -1199,6 +1306,16 @@ fn resolve_property(
     node: &NodeData<'_>,
     ctx: &PropContext,
 ) -> Option<PropValue> {
+    // A synthetic (app-generated) book answers from its pre-resolved property
+    // table; `ctx` is irrelevant here (the owner href and every value are
+    // already baked into the table by the caller).
+    if let NodeData::Synthetic(book) = node {
+        return book
+            .props
+            .iter()
+            .find(|(q, _)| q == qname)
+            .map(|(_, v)| v.clone());
+    }
     let ns = qname.ns.as_str();
     let local = qname.local.as_str();
 
@@ -1226,7 +1343,16 @@ fn resolve_property(
                 "card:addressbook-query",
                 "card:addressbook-multiget",
             ])),
-            ("supported-report-set", NodeData::Home) => Some(PropValue::Elements(Vec::new())),
+            // The address-book home advertises the DAVACL + oc report set the
+            // same way the DAV root does (live capture 2026-12-08).
+            ("supported-report-set", NodeData::Home) => Some(report_set(&[
+                "d:expand-property",
+                "d:principal-match",
+                "d:principal-property-search",
+                "d:principal-search-property-set",
+                "oc:filter-comments",
+                "oc:filter-files",
+            ])),
             ("sync-token", NodeData::Book(book)) => Some(PropValue::Text(format!(
                 "{SYNCTOKEN_PREFIX}{}",
                 book.book.synctoken
@@ -1234,7 +1360,22 @@ fn resolve_property(
             ("owner", _) => Some(PropValue::Elements(vec![
                 XmlElement::new("d:href").text(ctx.principal_href.clone())
             ])),
-            ("current-user-privilege-set", NodeData::Home) => Some(privilege_set(false)),
+            // The caller's own home: the owner holds every privilege, including
+            // `{DAV:}all` (live capture 2026-12-08 — a book stops at the ten
+            // without `all`).
+            ("current-user-privilege-set", NodeData::Home) => Some(privileges(&[
+                "all",
+                "read",
+                "write",
+                "write-properties",
+                "write-content",
+                "unlock",
+                "bind",
+                "unbind",
+                "write-acl",
+                "read-acl",
+                "read-current-user-privilege-set",
+            ])),
             ("current-user-privilege-set", NodeData::Book(_)) => {
                 if ctx.read_only {
                     Some(read_only_privilege_set())
@@ -1387,6 +1528,258 @@ fn read_only_privilege_set() -> PropValue {
             .map(|name| XmlElement::new("d:privilege").child(XmlElement::new(format!("d:{name}"))))
             .collect(),
     )
+}
+
+/// A fixed `{DAV:}privilege` list in the given order — the address-book home
+/// (the owner holds `{DAV:}all`) and the two app-generated collections (each
+/// with the restricted set from the live capture) use these.
+fn privileges(names: &[&str]) -> PropValue {
+    PropValue::Elements(
+        names
+            .iter()
+            .map(|name| {
+                XmlElement::new("d:privilege").child(XmlElement::new(format!("d:{name}")))
+            })
+            .collect(),
+    )
+}
+
+/// `{DAV:}resourcetype` of an address book: a collection that is also a
+/// `{carddav}addressbook`.
+fn addressbook_resourcetype() -> PropValue {
+    PropValue::Elements(vec![
+        XmlElement::new("d:collection"),
+        XmlElement::new("card:addressbook"),
+    ])
+}
+
+/// `{carddav}supported-address-data` (vCard 3.0/4.0 + jCard), shared by every
+/// address book.
+fn supported_address_data() -> PropValue {
+    PropValue::Elements(vec![
+        XmlElement::new("card:address-data-type")
+            .attr("content-type", "text/vcard")
+            .attr("version", "3.0"),
+        XmlElement::new("card:address-data-type")
+            .attr("content-type", "text/vcard")
+            .attr("version", "4.0"),
+        XmlElement::new("card:address-data-type")
+            .attr("content-type", "application/vcard+json")
+            .attr("version", "4.0"),
+    ])
+}
+
+/// `{carddav}supported-collation-set`, shared by every address book.
+fn supported_collation_set() -> PropValue {
+    PropValue::Elements(vec![
+        XmlElement::new("card:supported-collation").text("i;ascii-casemap"),
+        XmlElement::new("card:supported-collation").text("i;octet"),
+        XmlElement::new("card:supported-collation").text("i;unicode-casemap"),
+    ])
+}
+
+/// A single-href property value (`{DAV:}owner`).
+fn href_value(href: &str) -> PropValue {
+    PropValue::Elements(vec![XmlElement::new("d:href").text(href.to_string())])
+}
+
+/// The system address book's synctoken when the home listing must advertise it:
+/// gated on the `dav` app's `system_addressbook_exposed` config (an absent key
+/// means exposed — the config lexicon's `defaultRaw: true`) **and** on the
+/// existence of the `principals/system/system` / `system` row
+/// (`UserAddressBooks::getChildren()`).
+async fn system_book_synctoken(state: &AppState) -> Result<Option<i64>> {
+    let exposed = match state
+        .db
+        .appconfig_value("dav", "system_addressbook_exposed")
+        .await?
+    {
+        None => true,
+        Some(value) => matches!(
+            value.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+    };
+    if !exposed {
+        return Ok(None);
+    }
+    Ok(state
+        .db
+        .address_book_by_uri("principals/system/system", "system")
+        .await?
+        .map(|book| book.synctoken))
+}
+
+/// True when the contactsinteraction app is enabled instance-wide
+/// (`oc_appconfig` `enabled = 'yes'`), the condition under which `PluginManager`
+/// loads its `recent` address-book provider. Group-restricted enabling (a JSON
+/// group list) is not reproduced — declared deviation.
+async fn contactsinteraction_enabled(state: &AppState) -> Result<bool> {
+    Ok(state
+        .db
+        .appconfig_value(CONTACTSINTERACTION_APP, "enabled")
+        .await?
+        .as_deref()
+        == Some("yes"))
+}
+
+/// The synthetic property table for `z-server-generated--system`. The
+/// displayname/description are the `dav`-app l10n strings (`SystemAddressbook`
+/// rewrites them); the synctoken drives `{DAV:}sync-token`,
+/// `{calendarserver}getctag` and `{sabredav}sync-token` exactly as an owned
+/// book's does.
+fn system_book_synthetic(synctoken: i64, dav_l10n: &DavL10n, base: &str) -> SyntheticBook {
+    SyntheticBook {
+        props: vec![
+            (PropQName::dav("resourcetype"), addressbook_resourcetype()),
+            (
+                PropQName::dav("displayname"),
+                PropValue::Text(dav_l10n.translate("Accounts").to_string()),
+            ),
+            (
+                PropQName::carddav("addressbook-description"),
+                PropValue::Text(
+                    dav_l10n
+                        .translate("System address book which holds all accounts")
+                        .to_string(),
+                ),
+            ),
+            (
+                PropQName::dav("owner"),
+                href_value(&format!("{base}principals/system/system/")),
+            ),
+            (
+                PropQName::dav("supported-report-set"),
+                report_set(&[
+                    "d:sync-collection",
+                    "d:expand-property",
+                    "d:principal-match",
+                    "d:principal-property-search",
+                    "d:principal-search-property-set",
+                    "card:addressbook-multiget",
+                    "card:addressbook-query",
+                    "oc:filter-comments",
+                    "oc:filter-files",
+                ]),
+            ),
+            (
+                PropQName::dav("current-user-privilege-set"),
+                privileges(&[
+                    "write-properties",
+                    "read",
+                    "read-acl",
+                    "read-current-user-privilege-set",
+                ]),
+            ),
+            (
+                PropQName::dav("sync-token"),
+                PropValue::Text(format!("{SYNCTOKEN_PREFIX}{synctoken}")),
+            ),
+            (
+                PropQName::new(NS_CALENDARSERVER, "getctag"),
+                PropValue::Text(synctoken.to_string()),
+            ),
+            (
+                PropQName::new(NS_SABREDAV, "sync-token"),
+                PropValue::Text(synctoken.to_string()),
+            ),
+            (
+                PropQName::carddav("max-resource-size"),
+                PropValue::Text(MAX_RESOURCE_SIZE.to_string()),
+            ),
+            (
+                PropQName::carddav("supported-address-data"),
+                supported_address_data(),
+            ),
+            (
+                PropQName::carddav("supported-collation-set"),
+                supported_collation_set(),
+            ),
+            // The system principal belongs to no group, so `{oc}groups` is an
+            // empty element (200), not a 404.
+            (PropQName::owncloud("groups"), PropValue::Elements(vec![])),
+        ],
+    }
+}
+
+/// The synthetic property table for
+/// `z-app-generated--contactsinteraction--recent`. The displayname is the
+/// contactsinteraction l10n string; `getctag`/`getlastmodified` derive from the
+/// user's most recent contact (`None` => `getctag` `.../sync/0` and no
+/// `getlastmodified`). The book is read-only and is **not** a sync collection,
+/// so it advertises no `{DAV:}sync-token` and no `{carddav}addressbook-description`.
+fn recent_book_synthetic(
+    ci_l10n: &DavL10n,
+    last_contact: Option<i64>,
+    base: &str,
+    user: &str,
+) -> SyntheticBook {
+    let mut props = vec![
+        (PropQName::dav("resourcetype"), addressbook_resourcetype()),
+        (
+            PropQName::dav("displayname"),
+            PropValue::Text(ci_l10n.translate("Recently contacted").to_string()),
+        ),
+        (
+            PropQName::dav("owner"),
+            href_value(&format!(
+                "{base}principals/users/{}/",
+                encode_path_segment(user)
+            )),
+        ),
+        (
+            PropQName::dav("supported-report-set"),
+            report_set(&[
+                "d:expand-property",
+                "d:principal-match",
+                "d:principal-property-search",
+                "d:principal-search-property-set",
+                "card:addressbook-multiget",
+                "card:addressbook-query",
+                "oc:filter-comments",
+                "oc:filter-files",
+            ]),
+        ),
+        (
+            PropQName::dav("current-user-privilege-set"),
+            privileges(&[
+                "unbind",
+                "read",
+                "read-acl",
+                "read-current-user-privilege-set",
+            ]),
+        ),
+        (
+            PropQName::new(NS_CALENDARSERVER, "getctag"),
+            PropValue::Text(format!(
+                "{SYNCTOKEN_PREFIX}{}",
+                last_contact.unwrap_or(0)
+            )),
+        ),
+        (
+            PropQName::carddav("max-resource-size"),
+            PropValue::Text(MAX_RESOURCE_SIZE.to_string()),
+        ),
+        (
+            PropQName::carddav("supported-address-data"),
+            supported_address_data(),
+        ),
+        (
+            PropQName::carddav("supported-collation-set"),
+            supported_collation_set(),
+        ),
+        (
+            PropQName::owncloud("read-only"),
+            PropValue::Text("1".to_string()),
+        ),
+    ];
+    if let Some(ts) = last_contact {
+        props.push((
+            PropQName::dav("getlastmodified"),
+            PropValue::Text(http_date(ts)),
+        ));
+    }
+    SyntheticBook { props }
 }
 
 // ---------------------------------------------------------------------------

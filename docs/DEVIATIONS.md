@@ -29,14 +29,15 @@ Status vocabulary:
 | `unauthenticated-delegates` | auth | intentional | a request with no Basic header is delegated, never refused with 401 (the web UI authenticates DAV by session cookie, which the sidecar cannot evaluate) |
 | `photo-delegated` | delegation | accepted | `?photo` → 501 → PHP |
 | `export-delegated` | delegation | accepted | `?export` → 501 → PHP |
-| `home-listing-php` | routing | accepted | home listing (and app-generated books) served by PHP |
+| `home-listing-php` | routing | resolved | the sidecar serves the home listing natively; nginx still routes to PHP until the location flip |
 | `writes-501` | writes | resolved | card `PUT`/`DELETE` are native; `MKCOL`/`PROPPATCH`/`MOVE`/`COPY`/`POST` and collection writes → 501 → PHP |
 | `shared-books-php` | routing | resolved | owned + user/group-shared `oc_dav_shares` books are served with the sharing properties |
 | `shared-unshare-tombstone-semantics` | routing | intentional | tombstones exclude by `resourceid` (CalDAV semantics); PHP CardDAV uses `s.id` and never hides a surviving group share |
 | `shared-write-actor` | writes | intentional | the outbox has no actor column, so a shared write is attributed to the owner |
 | `shared-books-group-backends` | routing | intentional | group expansion is database-only; LDAP/circles and `hideFromCollaboration()` are invisible |
 | `shared-books-listing-order` | routing | intentional | owned books first, then shared rows ordered by id |
-| `contactsinteraction-php` | routing | accepted | `z-app-generated--contactsinteraction--recent` is PHP-only |
+| `contactsinteraction-php` | routing | accepted | app-generated books are advertised in the home listing as synthetic nodes; their own paths are still 501 → PHP |
+| `contactsinteraction-group-enablement` | routing | intentional | the recent book needs contactsinteraction enabled instance-wide; group-restricted enabling is not reproduced |
 | `bruteforce-recording-off` | auth | intentional | failed logins are not recorded by default |
 | `no-event-dispatch` | writes | intentional | a native write queues the event in `oc_dav_event_outbox`; no listener runs in the sidecar |
 | `events-queued-not-dispatched` | writes | intentional | the request returns after one committed outbox row + `pg_notify`; every effect runs in the companion PHP worker |
@@ -74,16 +75,24 @@ and are replayed to PHP by nginx (`error_page 501`).
 
 ### Routing
 
-**`home-listing-php`** — nginx keeps
-`/remote.php/dav/addressbooks/users/<u>` on PHP because PHP also advertises the
-app-generated collections. The sidecar's own `Home` handler (only reachable if
-the route is misconfigured) lists just `oc_addressbooks`.
+**`home-listing-php` (resolved)** — the sidecar now serves the address-book
+home listing natively: the home node, the owned and shared `oc_dav_shares`
+books, and the two app-generated collections (`z-server-generated--system`,
+`z-app-generated--contactsinteraction--recent`) as fixed synthetic nodes whose
+properties are reproduced from a live capture (`tests/captures/ab-home/`).
+Production nginx still routes the home to PHP until the location flip, which is
+orchestrated separately in INFRA.
 
 **`shared-books-php` / `contactsinteraction-php`** — the sidecar now serves
 owned, user-shared and database-group-shared `oc_dav_shares` books through a
 single `visible_books()` path, with the owner's sharing properties and the
-read-only write ACL. The system book and the `contactsinteraction` book stay on
-PHP because they are not backed by `oc_addressbooks`/`oc_cards` rows. The three
+read-only write ACL. The system book and the `contactsinteraction` book have no
+`oc_addressbooks`/`oc_cards` rows, so the home listing models them as fixed
+synthetic nodes (reproduced from a live capture); a direct `PROPFIND` on their
+own paths, and on cards under them, still answers 501 and is replayed to PHP.
+The recent book is gated on the contactsinteraction app being enabled
+instance-wide (`enabled = 'yes'`); group-restricted enabling (a JSON group list)
+is not reproduced (`contactsinteraction-group-enablement`). The three
 shared-book limitations (tombstone semantics, group backends, write actor) are
 listed above.
 
